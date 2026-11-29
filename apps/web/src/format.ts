@@ -10,3 +10,12 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
   if (!res.ok) throw new Error((data as { error?: string }).error ?? `Request failed (${res.status})`);
   return data as T;
 }
+
+/** Friendlier display for option/future symbols, e.g. NIFTY26DEC0124000CE -> NIFTY 01 Dec 24000 CE. Falls back to the raw symbol. */
+export function prettySymbol(sym: string): string {
+  const opt = sym.match(/^([A-Z&-]+?)(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{2})(\d+)(CE|PE)$/);
+  if (opt) return `${opt[1]} ${opt[4]} ${opt[3]!.charAt(0)}${opt[3]!.slice(1).toLowerCase()} ${opt[5]} ${opt[6]}`;
+  const fut = sym.match(/^([A-Z&-]+?)(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)FUT$/);
+  if (fut) return `${fut[1]} ${fut[3]!.charAt(0)}${fut[3]!.slice(1).toLowerCase()} FUT`;
+  return sym;
+}
