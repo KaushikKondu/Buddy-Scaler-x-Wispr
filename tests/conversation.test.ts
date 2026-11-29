@@ -207,6 +207,38 @@ describe("memory layers", () => {
   });
 });
 
+describe("risk limits by voice", () => {
+  it("raising a limit needs a spoken confirmation, then the blocked order can go through", async () => {
+    await say("buy nifty futures 1 lot carry forward market");
+    expect(await say("first")).toMatch(/set max order value to 20 lakh/);
+    expect(await say("change my max order value to 20lakh")).toMatch(/from ₹5,00,000 to ₹20,00,000.*Say confirm/);
+    expect(await say("confirm")).toMatch(/risk limits are updated/);
+    const st = (await ctx.app.inject({ url: "/api/state" })).json();
+    expect(st.risk.maxOrderValue).toBe(2000000);
+  });
+  it("tightening a limit applies immediately", async () => {
+    expect(await say("reduce max lots to 2")).toMatch(/Max lots per order is now 2/);
+  });
+  it("'set my stop loss at 120' is not mistaken for a limit change", async () => {
+    await say("buy 10 shares reliance intraday market");
+    expect(await say("set my stop loss at 1300")).toMatch(/Stop loss/);
+  });
+});
+
+describe("Buddy never acts on its own voice", () => {
+  it("drops a transcript of Buddy's last reply heard through the speakers", async () => {
+    expect(await say("to 10 lakh.")).toMatch(/didn't understand/);
+    await ctx.conversation.handle("sorry, i didnt understand, i heard 210 lack, missing, the instrument and whether to buy or sell.", { voice: true });
+    const orders = (await ctx.app.inject({ url: "/api/state" })).json().orders;
+    expect(orders).toHaveLength(0);
+  });
+  it("still accepts short answers that repeat words from the question", async () => {
+    expect(await say("buy 10 shares reliance")).toMatch(/Intraday or delivery/);
+    await ctx.conversation.handle("delivery", { voice: true });
+    expect(await say("market")).toMatch(/Bought 10 RELIANCE/);
+  });
+});
+
 describe("interrupting (barge-in)", () => {
   it("drops Buddy's own words picked up while it was speaking", async () => {
     expect(await say("buy 10 shares reliance")).toMatch(/Intraday or delivery/);

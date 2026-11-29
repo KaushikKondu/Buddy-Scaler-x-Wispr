@@ -16,6 +16,15 @@ services:
     depends_on:
       - whisper
     restart: unless-stopped
+    # Optional for development: `docker compose watch` rebuilds Buddy automatically when the code changes.
+    develop:
+      watch:
+        - action: rebuild
+          path: ./apps
+          ignore: [node_modules/, dist/, dist-demo/, public/vad/]
+        - action: rebuild
+          path: ./packages
+          ignore: [node_modules/]
 
   whisper:
     build:

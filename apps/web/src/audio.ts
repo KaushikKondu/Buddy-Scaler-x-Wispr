@@ -1,5 +1,5 @@
 import type { MicVAD } from "@ricky0123/vad-web";
-import { useBuddy } from "./store";
+import { bargeInActive, useBuddy } from "./store";
 import { DEMO, send } from "./socket";
 
 // ---------------------------------------------------------------------------
@@ -71,19 +71,20 @@ export function speak(text: string, force = false) {
   u.lang = voice?.lang ?? "en-IN";
   u.rate = 1;
   u.pitch = 1;
-  const barge = useBuddy.getState().bargeIn;
-  u.onstart = () => {
-    useBuddy.getState().set({ speaking: true });
-    if (!barge || force) pauseListening();
-  };
+  const barge = bargeInActive() && !force;
+  // Mark Buddy as speaking right away (onstart can fire late or not at all) and stop listening unless barge-in is on.
+  useBuddy.getState().set({ speaking: true });
+  if (!barge) pauseListening();
+  u.onstart = () => { useBuddy.getState().set({ speaking: true }); };
   const done = () => {
-    speakingUntil = Date.now() + (barge ? 0 : 300);
+    // Keep ignoring the mic briefly after speech ends: speakers and the room keep ringing for a moment.
+    speakingUntil = Date.now() + (barge ? 0 : 700);
     useBuddy.getState().set({ speaking: false });
     setTimeout(() => {
       resumeListening();
       const st = useBuddy.getState();
       if (st.micOn && ["responding", "completed", "error"].includes(st.uiState)) st.set({ uiState: "listening" });
-    }, barge ? 0 : 300);
+    }, barge ? 0 : 700);
   };
   u.onend = done;
   u.onerror = done;
@@ -150,7 +151,7 @@ function demoMicOn() {
     const text = r[0]?.transcript?.trim();
     if (!text) return;
     const barge = isSpeaking();
-    if (barge && !useBuddy.getState().bargeIn) return;
+    if (barge && !bargeInActive()) return;
     if (barge) stopSpeaking();
     send({ type: "text", text, source: "voice", bargeIn: barge });
   };
@@ -164,6 +165,18 @@ function demoMicOn() {
   try { rec.start(); } catch { /* ignore */ }
   s.set({ micOn: true, micError: null, uiState: "listening" });
   send({ type: "mic", on: true });
+}
+
+/** Headphones (AirPods, wired, headsets) mean Buddy's voice won't reach the mic, so interrupting by voice is safe. */
+async function detectHeadphones() {
+  try {
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    const labels = devs.filter((d) => d.deviceId === "default" || d.kind === "audiooutput").map((d) => d.label).join(" ");
+    const outDefault = devs.find((d) => d.kind === "audiooutput" && d.deviceId === "default")?.label ?? "";
+    const inDefault = devs.find((d) => d.kind === "audioinput" && d.deviceId === "default")?.label ?? "";
+    const re = /airpods|headphone|headset|earphone|earbud|buds|jabra|bose|beats|wh-1000|wf-1000|sennheiser/i;
+    useBuddy.getState().set({ headphones: re.test(outDefault) || re.test(inDefault) || (!outDefault && re.test(labels)) });
+  } catch { useBuddy.getState().set({ headphones: false }); }
 }
 
 export async function micOn(): Promise<void> {
@@ -192,17 +205,19 @@ export async function micOn(): Promise<void> {
       },
       // Fires once the speech has lasted ~300 ms: real talk, not a click. Interrupt Buddy here.
       onSpeechRealStart: () => {
-        if (isSpeaking() && useBuddy.getState().bargeIn) { stopSpeaking(); useBuddy.getState().set({ uiState: "listening" }); }
+        if (isSpeaking() && bargeInActive()) { stopSpeaking(); useBuddy.getState().set({ uiState: "listening" }); }
       },
       onSpeechEnd: (audio: Float32Array) => {
         const barge = startedWhileSpeaking;
         startedWhileSpeaking = false;
         if (audio.length > 16000 * 15) return;
-        if ((barge || isSpeaking()) && !useBuddy.getState().bargeIn) return; // without barge-in, never transcribe over Buddy
+        if ((barge || isSpeaking()) && !bargeInActive()) return; // without barge-in, never transcribe over Buddy
         send({ type: "audio", wavBase64: toBase64(encodeWav(audio)), bargeIn: barge });
       },
     });
     vad.start();
+    void detectHeadphones();
+    navigator.mediaDevices.addEventListener?.("devicechange", () => void detectHeadphones());
     s.set({ micOn: true, micError: null, uiState: "listening" });
     send({ type: "mic", on: true });
   } catch (e) {

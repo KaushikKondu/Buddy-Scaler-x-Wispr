@@ -50,6 +50,9 @@ export interface ParsedIntent {
   symbol?: string;
 }
 
+/** Bumped with every change; shown in the UI and /api/health so a stale server or page is obvious. */
+export const BUDDY_VERSION = "0.6.0 · 29 Nov 2026";
+
 /** Defaults the trader set by voice ("always intraday", "default market"). Used only when they don't say it. */
 export interface TradingPrefs { product?: "MIS" | "CARRY"; orderType?: "MARKET" }
 
@@ -157,6 +160,7 @@ export interface HealthStatus {
   mode: "PAPER" | "LIVE";
   liveAllowed: boolean;
   ipGuard: "not configured" | "match" | "mismatch" | "unknown";
+  version?: string;
 }
 
 export interface OrderCard {

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { UiState } from "@buddy/shared";
-import { useBuddy } from "../store";
+import { bargeInActive, useBuddy } from "../store";
 import { micOff, micOn, stopSpeaking } from "../audio";
 import { send } from "../socket";
 import { inr, prettySymbol } from "../format";
@@ -13,7 +13,8 @@ const LABEL: Record<UiState, string> = {
 const EXAMPLES = ["Nifty ka 24000 CE ke 2 lots le lo", "Reliance ke 10 quantity buy karo", "Make that 1 lot instead", "Set my stop loss at 150", "Aaj ka P&L kitna hua?"];
 
 export function Assistant() {
-  const { chat, uiState, micOn: on, micError, card, speaking, draftText, bargeIn } = useBuddy();
+  const { chat, uiState, micOn: on, micError, card, speaking, draftText } = useBuddy();
+  const bargeIn = bargeInActive();
   const [text, setText] = useState("");
   const feed = useRef<HTMLDivElement>(null);
   useEffect(() => { const el = feed.current; if (el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" }); }, [chat.length, card]);

@@ -2,6 +2,7 @@ import { useBuddy } from "../store";
 import { api } from "../format";
 import { DEMO } from "../socket";
 import { GearIcon, StopIcon } from "./Icons";
+import { BUDDY_VERSION } from "@buddy/shared";
 
 export function Header({ onSettings }: { onSettings: () => void }) {
   const { health, connected } = useBuddy();
@@ -12,6 +13,7 @@ export function Header({ onSettings }: { onSettings: () => void }) {
       <div className="brand">
         <span className="mark" aria-hidden />
         <span className="name">Buddy</span>
+        <span className="ver" title={`Page ${BUDDY_VERSION}${health?.version ? ` · server ${health.version}` : ""}`}>v{BUDDY_VERSION.split(" ")[0]}{health?.version && health.version !== BUDDY_VERSION ? " · reload" : ""}</span>
       </div>
       <span className={`mode ${live ? "live" : ""}`}>{live ? "Live" : "Paper"}</span>
       <span className="source"><i className={connected ? "on" : ""} />{connected ? source : "Reconnecting…"}</span>

@@ -5,6 +5,7 @@ import type { RiskSettings } from "@buddy/shared";
 import { useBuddy } from "../store";
 import { api } from "../format";
 import { DEMO } from "../socket";
+import { BUDDY_VERSION } from "@buddy/shared";
 import { CloseIcon } from "./Icons";
 
 const FIELDS: Array<[keyof RiskSettings, string, string]> = [
@@ -21,7 +22,7 @@ const FIELDS: Array<[keyof RiskSettings, string, string]> = [
 export function Settings({ onClose, demoRisk }: { onClose: () => void; demoRisk: RiskSettings | null }) {
   const { risk, riskConfigured, health, set } = useBuddy();
   const [tab, setTab] = useState<"risk" | "voice" | "broker" | "mode">(riskConfigured ? "voice" : "risk");
-  const { voiceURI, bargeIn } = useBuddy();
+  const { voiceURI, bargeInPref, headphones } = useBuddy();
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>(() => englishVoices());
   useEffect(() => {
     const synth = window.speechSynthesis;
@@ -85,8 +86,14 @@ export function Settings({ onClose, demoRisk }: { onClose: () => void; demoRisk:
             </label>
             <div className="row"><button className="ghost" onClick={() => speak("Bought 2 lots of Nifty 24000 call at ₹182.50. Your stop loss is at ₹150.", true)}>Preview voice</button></div>
             <p className="muted small">On a Mac you can add more natural voices: System Settings → Accessibility → Spoken Content → System voice → Manage Voices, then download an English (India, UK or US) voice marked Premium or Enhanced and reload Buddy.</p>
-            <label className="check"><input type="checkbox" checked={bargeIn} onChange={(e) => { set({ bargeIn: e.target.checked }); save("buddy.bargeIn", e.target.checked); }} /> Let me interrupt Buddy by speaking (works best with headphones)</label>
-            <p className="muted small">If Buddy keeps stopping itself on speakers, turn this off. You can always click "Stop speaking".</p>
+            <label className="wide"><span>Interrupt by voice</span>
+              <select value={bargeInPref} onChange={(e) => { const v = e.target.value as "auto" | "on" | "off"; set({ bargeInPref: v }); save("buddy.bargeInPref", v); }}>
+                <option value="auto">Automatic: only with headphones {headphones ? "(headphones detected)" : "(no headphones detected)"}</option>
+                <option value="on">Always (use with headphones)</option>
+                <option value="off">Never</option>
+              </select>
+            </label>
+            <p className="muted small">On laptop speakers the mic can hear Buddy, so interrupting is off unless headphones are connected. You can always click "Stop speaking".</p>
           </div>
         )}
 
@@ -114,6 +121,7 @@ export function Settings({ onClose, demoRisk }: { onClose: () => void; demoRisk:
               <li><span>Speech-to-text</span><b>{DEMO ? "Browser (demo)" : health?.whisper}</b></li>
               <li><span>Claude fallback</span><b>{health?.claude}</b></li>
               <li><span>Static IP check</span><b>{health?.ipGuard}</b></li>
+              <li><span>Version</span><b>page {BUDDY_VERSION}{health?.version && health.version !== BUDDY_VERSION ? ` · server ${health.version} (reload or rebuild)` : ""}</b></li>
             </ul>
 
             <p className="muted">Run the Docker version (<code>docker compose up --build</code>) to connect Zerodha Kite, Claude and local Whisper speech-to-text.</p>
@@ -135,6 +143,7 @@ export function Settings({ onClose, demoRisk }: { onClose: () => void; demoRisk:
               <li><span>Speech-to-text</span><b>{DEMO ? "Browser (demo)" : health?.whisper}</b></li>
               <li><span>Claude fallback</span><b>{health?.claude}</b></li>
               <li><span>Static IP check</span><b>{health?.ipGuard}</b></li>
+              <li><span>Version</span><b>page {BUDDY_VERSION}{health?.version && health.version !== BUDDY_VERSION ? ` · server ${health.version} (reload or rebuild)` : ""}</b></li>
             </ul>
             <p className="muted">Kite redirect URL: <code>{location.origin}/api/kite/callback</code></p>
           </div>

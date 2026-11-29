@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { WebSocket } from "ws";
-import type { ClientMessage, HealthStatus, RiskSettings, ServerMessage, TradingPrefs } from "@buddy/shared";
+import { BUDDY_VERSION, type ClientMessage, type HealthStatus, type RiskSettings, type ServerMessage, type TradingPrefs } from "@buddy/shared";
 import { InstrumentResolver } from "@buddy/nlu";
 import { PaperBroker, type Broker } from "@buddy/broker";
 import { loadConfig, type Config } from "./config.js";
@@ -84,7 +84,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   async function health(): Promise<HealthStatus> {
     return {
       server: "ok", whisper: whisperOk ? "ok" : "unavailable", kite: kiteState, claude: claude.ready ? "ready" : "key not set",
-      market: market.source, mode, liveAllowed: cfg.ALLOW_LIVE, ipGuard: (await ipGuard.check()).status,
+      market: market.source, mode, liveAllowed: cfg.ALLOW_LIVE, ipGuard: (await ipGuard.check()).status, version: BUDDY_VERSION,
     };
   }
 
@@ -108,6 +108,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     claude: { get ready() { return claude.ready; }, parse: (t, c) => claude.parse(t, c) },
     send, refresh, audit,
     prefs: { get: () => settings.prefs ?? {}, set: (p) => { settings.prefs = p; saveSettings(); } },
+    setRisk: async (r) => { settings.risk = r; saveSettings(); await refresh(); },
     liveGate: async () => {
       if (mode !== "LIVE") return null;
       if (!cfg.ALLOW_LIVE) return "ALLOW_LIVE is not enabled.";
@@ -227,7 +228,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
         switch (msg.type) {
           case "text":
             send({ type: "transcript", text: msg.text.slice(0, 500), source: msg.source ?? "text" });
-            await conversation.handle(msg.text.slice(0, 500), { bargeIn: msg.bargeIn });
+            await conversation.handle(msg.text.slice(0, 500), { bargeIn: msg.bargeIn, voice: msg.source === "voice" });
             break;
           case "audio": {
             send({ type: "state", state: "processing" });
@@ -241,7 +242,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
               break;
             }
             send({ type: "transcript", text: tr.text, source: "voice" });
-            await conversation.handle(tr.text, { uncertainNumbers: tr.uncertainNumbers, bargeIn: msg.bargeIn });
+            await conversation.handle(tr.text, { uncertainNumbers: tr.uncertainNumbers, bargeIn: msg.bargeIn, voice: true });
             break;
           }
           case "confirm": await conversation.confirmButton(); break;

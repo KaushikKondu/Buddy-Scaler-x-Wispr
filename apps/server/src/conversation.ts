@@ -19,13 +19,16 @@ export interface ConversationDeps {
   audit: (event: string, data: unknown) => void;
   /** Long-term memory: defaults the trader set by voice. */
   prefs: { get: () => TradingPrefs; set: (p: TradingPrefs) => void };
+  /** Save new risk limits (changed by voice, after confirmation when a limit is loosened). */
+  setRisk: (r: RiskSettings) => Promise<void>;
   now?: () => number;
 }
 
 type Ask = { slot: string; question: string; options?: Array<{ label: string; value: string }> };
 type Pending =
   | { kind: "place"; req: OrderRequest; ltp: number; card: OrderCard; expires: number; requireQty?: number; say: string; draft: ParsedIntent }
-  | { kind: "modify"; orderId: string; changes: { quantity?: number; price?: number; triggerPrice?: number }; expires: number; say: string };
+  | { kind: "modify"; orderId: string; changes: { quantity?: number; price?: number; triggerPrice?: number }; expires: number; say: string }
+  | { kind: "risk"; settings: RiskSettings; expires: number; say: string };
 
 const CONFIRM_WINDOW_MS = 15_000;
 const WORKING_MEMORY_MS = 5 * 60_000; // a half-built or blocked order is remembered for 5 minutes
@@ -114,10 +117,10 @@ export class Conversation {
   get isBusy() { return this.busy; }
 
   // ---------- entry point ----------
-  async handle(text: string, opts: { uncertainNumbers?: number[]; bargeIn?: boolean } = {}): Promise<void> {
-    this.d.audit("utterance", { text, bargeIn: opts.bargeIn });
-    // Speech that started while Buddy was talking may be Buddy's own voice coming back through the mic.
-    if (opts.bargeIn && this.isEcho(text)) { this.d.audit("echo_dropped", { text }); this.state("listening"); return; }
+  async handle(text: string, opts: { uncertainNumbers?: number[]; bargeIn?: boolean; voice?: boolean } = {}): Promise<void> {
+    this.d.audit("utterance", { text, bargeIn: opts.bargeIn, voice: opts.voice });
+    // Buddy's own voice coming back through the mic (laptop speakers) must never be treated as a command.
+    if ((opts.voice || opts.bargeIn) && this.isEcho(text, !!opts.bargeIn)) { this.d.audit("echo_dropped", { text }); this.state("listening"); return; }
     this.remember("trader", text);
     if (this.busy) { this.reply("Still placing your last order. One moment."); return; }
     this.state("processing");
@@ -132,6 +135,7 @@ export class Conversation {
       return;
     }
     if (this.handlePreference(norm.text)) return;
+    if (await this.handleLimitChange(norm.text)) return;
 
     // Forget stale memory.
     const now = this.now();
@@ -238,13 +242,54 @@ export class Conversation {
   }
 
   /** True when the transcript is mostly the sentence Buddy was just speaking (echo from the speakers). */
-  private isEcho(text: string): boolean {
-    if (this.now() - this.lastReply.at > 20_000) return false;
-    const said = new Set(normalize(this.lastReply.text).tokens);
-    const heard = normalize(text).tokens;
+  private isEcho(text: string, bargeIn: boolean): boolean {
+    if (this.now() - this.lastReply.at > 15_000) return false;
+    const toks = (t: string) => normalize(t.replace(/['’]/g, "")).tokens;
+    const said = toks(this.lastReply.text);
+    const heard = toks(text);
     if (heard.length === 0) return true;
-    const overlap = heard.filter((w) => said.has(w)).length / heard.length;
-    return overlap >= 0.6;
+    const near = (w: string) => said.some((s) => s === w || (w.length >= 4 && s.length >= 4 && s.slice(0, 4) === w.slice(0, 4)));
+    const overlap = heard.filter(near).length / heard.length;
+    // A short answer like "carry forward" can legitimately repeat words from the question, so only longer
+    // phrases count as echo, unless the speech started while Buddy was still talking.
+    return bargeIn ? heard.length >= 2 && overlap >= 0.6 : heard.length >= 4 && overlap >= 0.7;
+  }
+
+  /** "set max order value to 20 lakh": tighter limits apply at once, looser ones need a confirmation. */
+  private async handleLimitChange(t: string): Promise<boolean> {
+    if (!/\b(set|change|increase|raise|reduce|lower|decrease|update|make|badha|kam)\b/.test(t) || !/\b(limit|max|maximum|threshold|order value|loss|positions|margin)\b/.test(t)) return false;
+    const fields: Array<[RegExp, keyof RiskSettings, string]> = [
+      [/order value/, "maxOrderValue", "max order value"],
+      [/loss per trade|per trade/, "maxLossPerTrade", "max loss per trade"],
+      [/daily loss|day loss/, "dailyLossLimit", "daily loss limit"],
+      [/open positions|positions/, "maxOpenPositions", "max open positions"],
+      [/confirm|threshold/, "confirmationThreshold", "confirmation threshold"],
+      [/margin/, "maxMarginUtilisation", "max margin use"],
+      [/\blots?\b/, "maxLots", "max lots per order"],
+      [/quantity|qty/, "maxQuantity", "max quantity per order"],
+    ];
+    const hit = fields.find(([re]) => re.test(t));
+    if (!hit) return false;
+    const m = t.match(/\bto\s+(\d+(?:\.\d+)?)/) ?? t.match(/(\d+(?:\.\d+)?)\s*$/);
+    if (!m) { this.reply(`What should the ${hit[2]} be?`, "clarification"); return true; }
+    const current = this.d.risk();
+    if (!current) { this.reply("Set your risk limits in Settings first.", "error"); return true; }
+    const [, key, label] = hit;
+    let value = Number(m[1]);
+    if (key === "maxMarginUtilisation" && value > 1) value = value / 100;
+    const old = current[key] as number;
+    const next: RiskSettings = { ...current, [key]: value };
+    const money = ["maxOrderValue", "maxLossPerTrade", "dailyLossLimit", "confirmationThreshold"].includes(key);
+    const fmt = (n: number) => (money ? inr(n) : key === "maxMarginUtilisation" ? `${Math.round(n * 100)}%` : String(n));
+    const say = `Change ${label} from ${fmt(old)} to ${fmt(value)}.`;
+    if (value <= old) {
+      await this.d.setRisk(next);
+      this.reply(`Done. ${label.charAt(0).toUpperCase() + label.slice(1)} is now ${fmt(value)}.`, "completed");
+      return true;
+    }
+    this.pending = { kind: "risk", settings: next, expires: this.now() + CONFIRM_WINDOW_MS, say };
+    this.reply(`${say} This loosens a safety limit. Say confirm.`, "clarification");
+    return true;
   }
 
   /** A follow-up that changes details of the current order rather than starting a new one. */
@@ -289,6 +334,7 @@ export class Conversation {
         const opt = ask.options?.find((o) => t.some((w) => w.length >= 3 && (o.label.toLowerCase().includes(w) || o.value.toLowerCase().includes(w))));
         if (opt) out.instrumentText = opt.value;
         else if (!out.instrumentText) out.instrumentText = t.join(" ");
+        if (out.unit === undefined && out.quantity !== undefined && out.quantity >= 1000 && out.quantity % 50 === 0 && out.strike === undefined) out.strike = out.quantity;
         if (out.unit === undefined) delete out.quantity;
         break;
       }
@@ -605,7 +651,10 @@ export class Conversation {
     if (decision.verdict === "BLOCK") {
       this.d.send({ type: "orderCard", card: null });
       this.last = { draft: memory, at: this.now(), outcome: "blocked" };
-      return this.reply(`I can't place this. ${decision.reasons.join(" ")} You can change it, for example "make it 1 lot".`, "error");
+      const hint = decision.reasons.some((r) => r.includes("maximum order value"))
+        ? ` You can change the order, for example "make it 1 lot", or raise the limit: "set max order value to 20 lakh".`
+        : ` You can change it, for example "make it 1 lot".`;
+      return this.reply(`I can't place this. ${decision.reasons.join(" ")}${hint}`, "error");
     }
     if (decision.verdict === "CONFIRM") {
       const high = decision.reasons.some((r) => r.includes("confirmation threshold"));
@@ -632,6 +681,11 @@ export class Conversation {
       this.reply(`Please say confirm ${pend.requireQty}.`, "clarification"); return;
     }
     this.pending = null;
+    if (pend.kind === "risk") {
+      await this.d.setRisk(pend.settings);
+      this.reply("Done. Your risk limits are updated.", "completed");
+      return;
+    }
     if (pend.kind === "modify") {
       this.busy = true; this.state("executing");
       try {
@@ -703,6 +757,8 @@ export class Conversation {
 
   /** Button presses from the order card. */
   async confirmButton() { if (this.pending) await this.confirmPending({ numbers: this.pending.kind === "place" && this.pending.requireQty ? [this.pending.requireQty] : [], source: "RULES", raw: "button", confirm: "YES" }); }
+  /** Whether a confirmation (order or limit change) is waiting, for the on-screen Confirm button. */
+  get awaitingConfirm() { return this.pending !== null; }
   cancelButton() {
     if (this.pending) {
       if (this.pending.kind === "place") this.last = { draft: this.pending.draft, at: this.now(), outcome: "cancelled" };

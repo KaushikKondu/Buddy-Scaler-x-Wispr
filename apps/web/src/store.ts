@@ -21,7 +21,9 @@ interface BuddyState {
   /** Working memory from the server: the order being built and what is missing. */
   draftText: string | null;
   voiceURI: string | null;
-  bargeIn: boolean;
+  /** Interrupt Buddy by speaking: auto = only when headphones are connected (speakers would make Buddy hear itself). */
+  bargeInPref: "auto" | "on" | "off";
+  headphones: boolean;
   set: (p: Partial<BuddyState>) => void;
   addChat: (who: ChatLine["who"], text: string, source?: ChatLine["source"]) => void;
 }
@@ -50,7 +52,14 @@ export const useBuddy = create<BuddyState>((set) => ({
   micError: null,
   draftText: null,
   voiceURI: load<string | null>("buddy.voice", null),
-  bargeIn: load<boolean>("buddy.bargeIn", true),
+  bargeInPref: load<"auto" | "on" | "off">("buddy.bargeInPref", "auto"),
+  headphones: false,
   set: (p) => set(p),
   addChat: (who, text, source) => set((s) => ({ chat: [...s.chat.slice(-200), { id: nextId++, who, text, source }] })),
 }));
+
+/** Whether speaking over Buddy should interrupt it right now. */
+export function bargeInActive(): boolean {
+  const s = useBuddy.getState();
+  return s.bargeInPref === "on" || (s.bargeInPref === "auto" && s.headphones);
+}

@@ -1,6 +1,6 @@
 // Web demo backend: runs Buddy's real conversation engine, parser, resolver, risk engine and
 // paper broker inside the browser, on simulated prices. No Kite, Whisper or Claude in this mode.
-import type { ClientMessage, HealthStatus, RiskSettings, ServerMessage, TradingPrefs } from "@buddy/shared";
+import { BUDDY_VERSION, type ClientMessage, type HealthStatus, type RiskSettings, type ServerMessage, type TradingPrefs } from "@buddy/shared";
 import { InstrumentResolver } from "@buddy/nlu";
 import { PaperBroker } from "@buddy/broker";
 import { DEMO_RISK } from "@buddy/risk";
@@ -24,6 +24,7 @@ export class LocalServer {
       claude: { ready: false, parse: async () => null },
       send: (m) => this.emit(m), refresh: () => this.refresh(), audit: () => undefined,
       prefs: { get: () => this.prefs, set: (p) => { this.prefs = p; } },
+      setRisk: async (r) => { this.risk = r; await this.refresh(); },
     });
     this.paper.onChange(() => void this.refresh());
     this.market.onTick((s, p) => this.paper.onTick(s, p));
@@ -32,7 +33,7 @@ export class LocalServer {
   }
 
   health(): HealthStatus {
-    return { server: "ok", whisper: "unavailable", kite: "not configured", claude: "key not set", market: "demo", mode: "PAPER", liveAllowed: false, ipGuard: "not configured" };
+    return { server: "ok", whisper: "unavailable", kite: "not configured", claude: "key not set", market: "demo", mode: "PAPER", liveAllowed: false, ipGuard: "not configured", version: BUDDY_VERSION };
   }
 
   private async refresh() {
@@ -60,7 +61,7 @@ export class LocalServer {
         case "text": {
           const text = msg.text.slice(0, 500);
           this.emit({ type: "transcript", text, source: msg.source ?? "text" });
-          await this.conv.handle(text, { bargeIn: msg.bargeIn });
+          await this.conv.handle(text, { bargeIn: msg.bargeIn, voice: msg.source === "voice" });
           break;
         }
         case "confirm": await this.conv.confirmButton(); break;
