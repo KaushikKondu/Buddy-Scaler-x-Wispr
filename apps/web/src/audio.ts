@@ -2,40 +2,118 @@ import type { MicVAD } from "@ricky0123/vad-web";
 import { useBuddy } from "./store";
 import { DEMO, send } from "./socket";
 
+// ---------------------------------------------------------------------------
+// Voice output: pick the most natural voice available and speak numbers the way traders say them.
+// ---------------------------------------------------------------------------
+
+const NOVELTY = /\b(Albert|Bad News|Bahh|Bells|Boing|Bubbles|Cellos|Good News|Jester|Organ|Superstar|Trinoids|Whisper|Wobble|Zarvox|Fred|Junior|Ralph|Kathy|Grandma|Grandpa|Eddy|Flo|Reed|Rocko|Sandy|Shelley)\b/i;
+
+/** Higher is more human-sounding. Premium/enhanced/neural voices beat the default compact ones. */
+export function voiceScore(v: SpeechSynthesisVoice): number {
+  if (!v.lang.toLowerCase().startsWith("en")) return -1000;
+  let s = 0;
+  if (NOVELTY.test(v.name)) s -= 500;
+  if (/(premium|enhanced|neural|natural|siri)/i.test(v.name)) s += 60;
+  if (/google/i.test(v.name)) s += 35; // Chrome's online voices are smoother than the compact local ones
+  if (/microsoft .* online/i.test(v.name)) s += 40;
+  if (/compact/i.test(v.name)) s -= 20;
+  if (v.lang === "en-IN") s += 15;
+  else if (v.lang === "en-GB") s += 5;
+  return s;
+}
+
+export function englishVoices(): SpeechSynthesisVoice[] {
+  const synth = window.speechSynthesis;
+  if (!synth) return [];
+  return synth.getVoices().filter((v) => voiceScore(v) > -500).sort((a, b) => voiceScore(b) - voiceScore(a));
+}
+
+function chosenVoice(): SpeechSynthesisVoice | null {
+  const voices = englishVoices();
+  const wanted = useBuddy.getState().voiceURI;
+  return voices.find((v) => v.voiceURI === wanted) ?? voices[0] ?? null;
+}
+
+const crore = 1e7, lakh = 1e5;
+function rupeesToWords(n: number): string {
+  if (n >= crore) return `${+(n / crore).toFixed(2)} crore rupees`;
+  if (n >= lakh) return `${+(n / lakh).toFixed(2)} lakh rupees`;
+  return `${+n.toFixed(2)} rupees`;
+}
+
+/** Make written replies sound natural: ₹ amounts in lakh/crore, CE/PE as call/put, symbols as words. */
+export function speakable(text: string): string {
+  return text
+    .replace(/₹\s?([\d,]+(?:\.\d+)?)/g, (_, n: string) => rupeesToWords(Number(n.replace(/,/g, ""))))
+    .replace(/\bBANKNIFTY\b/g, "Bank Nifty").replace(/\bFINNIFTY\b/g, "Fin Nifty").replace(/\bMIDCPNIFTY\b/g, "Midcap Nifty")
+    .replace(/\bCE\b/g, "call").replace(/\bPE\b/g, "put").replace(/\bFUT\b/g, "future").replace(/P&L/g, "P and L")
+    .replace(/·/g, ",")
+    .replace(/\b([A-Z]{4,})\b/g, (w) => w.charAt(0) + w.slice(1).toLowerCase());
+}
+
+let speakingUntil = 0;
+function isSpeaking() { return useBuddy.getState().speaking || Date.now() < speakingUntil; }
+
+/** Stop talking immediately (used when the trader interrupts). */
+export function stopSpeaking() {
+  window.speechSynthesis?.cancel();
+  speakingUntil = 0;
+  useBuddy.getState().set({ speaking: false });
+}
+
+export function speak(text: string, force = false) {
+  const synth = window.speechSynthesis;
+  if (!synth) return;
+  synth.cancel(); // never queue: the newest reply wins
+  const u = new SpeechSynthesisUtterance(speakable(text));
+  const voice = chosenVoice();
+  u.voice = voice;
+  u.lang = voice?.lang ?? "en-IN";
+  u.rate = 1;
+  u.pitch = 1;
+  const barge = useBuddy.getState().bargeIn;
+  u.onstart = () => {
+    useBuddy.getState().set({ speaking: true });
+    if (!barge || force) pauseListening();
+  };
+  const done = () => {
+    speakingUntil = Date.now() + (barge ? 0 : 300);
+    useBuddy.getState().set({ speaking: false });
+    setTimeout(() => {
+      resumeListening();
+      const st = useBuddy.getState();
+      if (st.micOn && ["responding", "completed", "error"].includes(st.uiState)) st.set({ uiState: "listening" });
+    }, barge ? 0 : 300);
+  };
+  u.onend = done;
+  u.onerror = done;
+  synth.speak(u);
+}
+
+// ---------------------------------------------------------------------------
+// Voice input: Silero VAD + local Whisper (Docker), or the browser recogniser in the web demo.
+// With "interrupt by voice" on, the mic stays open while Buddy speaks; starting to talk stops Buddy.
+// ---------------------------------------------------------------------------
+
 let vad: MicVAD | null = null;
-// Web demo only: the browser's own speech recognition stands in for local Whisper.
+let stream: MediaStream | null = null;
+let startedWhileSpeaking = false;
+
 type Rec = { lang: string; continuous: boolean; interimResults: boolean; start(): void; stop(): void; abort(): void;
   onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }> }) => void) | null;
   onerror: ((e: { error: string }) => void) | null; onend: (() => void) | null };
 let rec: Rec | null = null;
 let recPaused = false;
 
-function demoMicOn() {
-  const s = useBuddy.getState();
-  const W = window as unknown as { SpeechRecognition?: new () => Rec; webkitSpeechRecognition?: new () => Rec };
-  const SR = W.SpeechRecognition ?? W.webkitSpeechRecognition;
-  if (!SR) { s.set({ micError: "This browser has no speech recognition here. Type commands instead, or run the Docker version for full voice." }); return; }
-  rec = new SR();
-  rec.lang = "en-IN"; rec.continuous = true; rec.interimResults = false;
-  rec.onresult = (e) => {
-    const r = e.results[e.results.length - 1];
-    if (!r?.isFinal || isSpeaking()) return;
-    const text = r[0]?.transcript?.trim();
-    if (text) send({ type: "text", text, source: "voice" });
-  };
-  rec.onerror = (e) => {
-    if (e.error === "not-allowed" || e.error === "service-not-allowed" || e.error === "audio-capture") {
-      rec = null;
-      useBuddy.getState().set({ micOn: false, uiState: "idle", micError: "The microphone is blocked in this preview. Type commands below, or run the Docker version for full voice." });
-    }
-  };
-  rec.onend = () => { if (rec && useBuddy.getState().micOn && !recPaused) { try { rec.start(); } catch { /* already started */ } } };
-  try { rec.start(); } catch { /* ignore */ }
-  s.set({ micOn: true, micError: null, uiState: "listening" });
-  send({ type: "mic", on: true });
+function pauseListening() {
+  vad?.pause();
+  if (rec) { recPaused = true; try { rec.abort(); } catch { /* ignore */ } }
 }
-let stream: MediaStream | null = null;
-let speakingUntil = 0;
+function resumeListening() {
+  if (!useBuddy.getState().micOn) return;
+  vad?.start();
+  if (rec && recPaused) { recPaused = false; try { rec.start(); } catch { /* already running */ } }
+}
 
 /** Encode 16 kHz mono float samples as a 16-bit PCM WAV file. */
 export function encodeWav(samples: Float32Array, sampleRate = 16000): Uint8Array {
@@ -59,6 +137,35 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(bin);
 }
 
+function demoMicOn() {
+  const s = useBuddy.getState();
+  const W = window as unknown as { SpeechRecognition?: new () => Rec; webkitSpeechRecognition?: new () => Rec };
+  const SR = W.SpeechRecognition ?? W.webkitSpeechRecognition;
+  if (!SR) { s.set({ micError: "This browser has no speech recognition here. Type commands instead, or run the Docker version for full voice." }); return; }
+  rec = new SR();
+  rec.lang = "en-IN"; rec.continuous = true; rec.interimResults = false;
+  rec.onresult = (e) => {
+    const r = e.results[e.results.length - 1];
+    if (!r?.isFinal) return;
+    const text = r[0]?.transcript?.trim();
+    if (!text) return;
+    const barge = isSpeaking();
+    if (barge && !useBuddy.getState().bargeIn) return;
+    if (barge) stopSpeaking();
+    send({ type: "text", text, source: "voice", bargeIn: barge });
+  };
+  rec.onerror = (e) => {
+    if (e.error === "not-allowed" || e.error === "service-not-allowed" || e.error === "audio-capture") {
+      rec = null;
+      useBuddy.getState().set({ micOn: false, uiState: "idle", micError: "The microphone is blocked in this preview. Type commands below, or run the Docker version for full voice." });
+    }
+  };
+  rec.onend = () => { if (rec && useBuddy.getState().micOn && !recPaused) { try { rec.start(); } catch { /* already started */ } } };
+  try { rec.start(); } catch { /* ignore */ }
+  s.set({ micOn: true, micError: null, uiState: "listening" });
+  send({ type: "mic", on: true });
+}
+
 export async function micOn(): Promise<void> {
   if (DEMO) { demoMicOn(); return; }
   const s = useBuddy.getState();
@@ -79,11 +186,20 @@ export async function micOn(): Promise<void> {
       redemptionFrames: 63, // 2 s of silence (63 x 32 ms frames) ends the utterance, so mid-sentence pauses don't cut it
       minSpeechFrames: 9, // ignore blips shorter than ~300 ms
       preSpeechPadFrames: 10,
-      onSpeechStart: () => { if (!isSpeaking()) useBuddy.getState().set({ uiState: "listening" }); },
+      onSpeechStart: () => {
+        startedWhileSpeaking = isSpeaking();
+        if (!startedWhileSpeaking) useBuddy.getState().set({ uiState: "listening" });
+      },
+      // Fires once the speech has lasted ~300 ms: real talk, not a click. Interrupt Buddy here.
+      onSpeechRealStart: () => {
+        if (isSpeaking() && useBuddy.getState().bargeIn) { stopSpeaking(); useBuddy.getState().set({ uiState: "listening" }); }
+      },
       onSpeechEnd: (audio: Float32Array) => {
-        // Never transcribe while (or right after) Buddy is talking: that would be Buddy's own voice.
-        if (isSpeaking() || audio.length > 16000 * 8) return;
-        send({ type: "audio", wavBase64: toBase64(encodeWav(audio)) });
+        const barge = startedWhileSpeaking;
+        startedWhileSpeaking = false;
+        if (audio.length > 16000 * 15) return;
+        if ((barge || isSpeaking()) && !useBuddy.getState().bargeIn) return; // without barge-in, never transcribe over Buddy
+        send({ type: "audio", wavBase64: toBase64(encodeWav(audio)), bargeIn: barge });
       },
     });
     vad.start();
@@ -102,30 +218,7 @@ export function micOff() {
   vad = null;
   stream?.getTracks().forEach((t) => t.stop());
   stream = null;
-  window.speechSynthesis?.cancel();
-  useBuddy.getState().set({ micOn: false, uiState: "idle", speaking: false });
+  stopSpeaking();
+  useBuddy.getState().set({ micOn: false, uiState: "idle" });
   send({ type: "mic", on: false });
-}
-
-function isSpeaking() { return useBuddy.getState().speaking || Date.now() < speakingUntil; }
-
-/** Speak a reply in English. The VAD is paused while speaking and for 300 ms after. */
-export function speak(text: string) {
-  const synth = window.speechSynthesis;
-  if (!synth) return;
-  const u = new SpeechSynthesisUtterance(text.replace(/₹/g, "rupees "));
-  const voices = synth.getVoices();
-  u.voice = voices.find((v) => v.lang === "en-IN") ?? voices.find((v) => v.lang.startsWith("en")) ?? null;
-  u.lang = u.voice?.lang ?? "en-IN";
-  u.rate = 1.05;
-  const s = useBuddy.getState();
-  u.onstart = () => { s.set({ speaking: true }); vad?.pause(); if (rec) { recPaused = true; try { rec.abort(); } catch { /* ignore */ } } };
-  const done = () => {
-    speakingUntil = Date.now() + 300;
-    useBuddy.getState().set({ speaking: false });
-    setTimeout(() => { if (rec && recPaused) { recPaused = false; try { rec.start(); } catch { /* ignore */ } } if (useBuddy.getState().micOn) { vad?.start(); const st = useBuddy.getState(); if (["responding", "completed", "error"].includes(st.uiState)) st.set({ uiState: "listening" }); } }, 300);
-  };
-  u.onend = done;
-  u.onerror = done;
-  synth.speak(u);
 }

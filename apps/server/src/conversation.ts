@@ -1,4 +1,4 @@
-import type { Instrument, Order, OrderCard, OrderRequest, ParsedIntent, Position, RiskSettings, ServerMessage, UiState } from "@buddy/shared";
+import { displayName, prettySymbol, type Instrument, type Order, type OrderCard, type OrderRequest, type ParsedIntent, type Position, type RiskSettings, type ServerMessage, type TradingPrefs, type UiState } from "@buddy/shared";
 import { mergeIntent, normalize, parseCommand, type InstrumentResolver, type Resolution } from "@buddy/nlu";
 import { evaluateRisk, roundToTick } from "@buddy/risk";
 import { BrokerError, type Broker } from "@buddy/broker";
@@ -17,15 +17,24 @@ export interface ConversationDeps {
   send: (m: ServerMessage) => void;
   refresh: () => Promise<void>;
   audit: (event: string, data: unknown) => void;
+  /** Long-term memory: defaults the trader set by voice. */
+  prefs: { get: () => TradingPrefs; set: (p: TradingPrefs) => void };
   now?: () => number;
 }
 
 type Ask = { slot: string; question: string; options?: Array<{ label: string; value: string }> };
 type Pending =
-  | { kind: "place"; req: OrderRequest; ltp: number; card: OrderCard; expires: number; requireQty?: number; say: string }
+  | { kind: "place"; req: OrderRequest; ltp: number; card: OrderCard; expires: number; requireQty?: number; say: string; draft: ParsedIntent }
   | { kind: "modify"; orderId: string; changes: { quantity?: number; price?: number; triggerPrice?: number }; expires: number; say: string };
 
 const CONFIRM_WINDOW_MS = 15_000;
+const WORKING_MEMORY_MS = 5 * 60_000; // a half-built or blocked order is remembered for 5 minutes
+const CONTEXT_MS = 10 * 60_000; // "it", "that", "same" refer back up to 10 minutes
+const SLOT_LABEL: Record<string, string> = {
+  instrument: "instrument", kind: "ETF, futures or option", optionType: "call or put", expiry: "expiry", strike: "strike",
+  product: "intraday or carry", orderType: "market or limit", price: "price", quantity: "quantity", unit: "lots or quantity",
+  action: "buy or sell", position: "which position", slTrigger: "stop-loss price",
+};
 const inr = (n: number) => {
   const r = Math.round(n * 100) / 100;
   return `₹${r.toLocaleString("en-IN", { minimumFractionDigits: Number.isInteger(r) ? 0 : 2, maximumFractionDigits: 2 })}`;
@@ -43,6 +52,11 @@ export class Conversation {
   private busy = false;
   private ctx: { symbol?: string; orderId?: string; lastAction?: string; at: number } = { at: 0 };
   private now: () => number;
+  // Memory layers: (1) working memory = draft/ask; (2) last order attempt; (3) conversation turns; (4) prefs via deps.
+  private last: { draft: ParsedIntent; at: number; outcome: "blocked" | "cancelled" | "placed" } | null = null;
+  private turns: Array<{ who: "trader" | "buddy"; text: string; at: number }> = [];
+  private lastReply = { text: "", at: 0 };
+  private touched = 0;
 
   constructor(private d: ConversationDeps) { this.now = d.now ?? Date.now; }
 
@@ -52,6 +66,34 @@ export class Conversation {
     this.d.send({ type: "reply", text, speak: true });
     this.state(state);
     this.d.audit("reply", { text });
+    this.remember("buddy", text);
+    this.lastReply = { text, at: this.now() };
+    this.d.send({ type: "draft", text: this.draft && this.ask ? this.describeDraft(this.draft, this.ask.slot) : null });
+  }
+  private remember(who: "trader" | "buddy", text: string) {
+    this.turns.push({ who, text, at: this.now() });
+    if (this.turns.length > 20) this.turns.shift();
+  }
+
+  /** The order being built, in plain words, for the on-screen memory chip. */
+  describeDraft(d: ParsedIntent, waiting?: string): string {
+    const parts: string[] = [];
+    if (d.action) parts.push(d.action.charAt(0) + d.action.slice(1).toLowerCase());
+    const ins = d.symbol ? this.d.resolver().get(d.symbol) : undefined;
+    if (ins) parts.push(displayName(ins));
+    else {
+      if (d.instrumentText) parts.push(d.instrumentText.toUpperCase());
+      if (d.strike !== undefined) parts.push(String(d.strike));
+      if (d.optionType) parts.push(d.optionType);
+      else if (d.kind === "FUT") parts.push("FUT");
+      else if (d.kind === "ETF") parts.push("ETF");
+      if (d.expiryText) parts.push(d.expiryText);
+    }
+    if (d.quantity !== undefined) parts.push(`${d.quantity} ${d.unit === "LOTS" ? (d.quantity === 1 ? "lot" : "lots") : d.unit === "RUPEES" ? "rupees" : "qty"}`);
+    if (d.product) parts.push(d.product === "MIS" ? "intraday" : d.product === "CNC" ? "delivery" : "carry forward");
+    if (d.orderType) parts.push(d.orderType === "LIMIT" && d.price !== undefined ? `limit ${d.price}` : d.orderType.toLowerCase());
+    const head = parts.join(" · ") || "New order";
+    return waiting ? `${head} — waiting for ${SLOT_LABEL[waiting] ?? waiting}` : head;
   }
   private repeats = { slot: "", count: 0 };
   private askUser(a: Ask) {
@@ -72,8 +114,11 @@ export class Conversation {
   get isBusy() { return this.busy; }
 
   // ---------- entry point ----------
-  async handle(text: string, opts: { uncertainNumbers?: number[] } = {}): Promise<void> {
-    this.d.audit("utterance", { text });
+  async handle(text: string, opts: { uncertainNumbers?: number[]; bargeIn?: boolean } = {}): Promise<void> {
+    this.d.audit("utterance", { text, bargeIn: opts.bargeIn });
+    // Speech that started while Buddy was talking may be Buddy's own voice coming back through the mic.
+    if (opts.bargeIn && this.isEcho(text)) { this.d.audit("echo_dropped", { text }); this.state("listening"); return; }
+    this.remember("trader", text);
     if (this.busy) { this.reply("Still placing your last order. One moment."); return; }
     this.state("processing");
     const norm = normalize(text);
@@ -86,16 +131,37 @@ export class Conversation {
       this.reply("Switching to live trading needs the on-screen confirmation. I can't do it by voice.");
       return;
     }
+    if (this.handlePreference(norm.text)) return;
+
+    // Forget stale memory.
+    const now = this.now();
+    if (this.ctx.at && now - this.ctx.at > CONTEXT_MS) this.ctx = { at: 0 };
+    if (this.last && now - this.last.at > WORKING_MEMORY_MS) this.last = null;
+    if (this.draft && this.touched && now - this.touched > WORKING_MEMORY_MS) this.reset();
+    this.touched = now;
+
     let p = parseCommand(text);
-    if (this.ctx.at && this.now() - this.ctx.at > 120_000) this.ctx = { at: 0 };
+    // "the instrument I already told" etc.: words that name no instrument fall back to what we already know.
+    if (p.instrumentText && !this.ask && (this.draft || this.last || this.ctx.symbol || this.pending) && this.d.resolver().isUnknown(p.instrumentText)) {
+      delete p.instrumentText;
+    }
 
     // 1. Waiting for a confirmation?
     if (this.pending) {
-      if (this.now() > this.pending.expires) { this.pending = null; this.d.send({ type: "orderCard", card: null }); }
-      else if (p.confirm === "YES") { await this.confirmPending(p); return; }
-      else if (p.confirm === "NO" || (p.action === "CANCEL" && !p.instrumentText)) {
+      if (now > this.pending.expires) { this.pending = null; this.d.send({ type: "orderCard", card: null }); }
+      else if (p.confirm === "YES") {
+        if (opts.bargeIn) { this.reply("I was still speaking. Please say confirm again.", "clarification"); return; }
+        await this.confirmPending(p); return;
+      } else if (p.confirm === "NO" || (p.action === "CANCEL" && !p.instrumentText)) {
+        if (this.pending.kind === "place") this.last = { draft: this.pending.draft, at: now, outcome: "cancelled" };
         this.pending = null; this.d.send({ type: "orderCard", card: null }); this.reset();
-        this.reply("Cancelled. Nothing was placed.", "completed"); return;
+        this.reply("Cancelled. Nothing was placed. You can change it, for example \"make it 1 lot\".", "completed"); return;
+      } else if (this.pending.kind === "place" && this.isCorrection(p)) {
+        // "make it 10 shares" while a confirmation is pending: change the pending order instead of starting over.
+        const base = this.pending.draft;
+        this.pending = null; this.d.send({ type: "orderCard", card: null });
+        this.reset(); this.draft = this.applyCorrection(base, p);
+        await this.process(); return;
       } else { this.pending = null; this.d.send({ type: "orderCard", card: null }); }
     }
 
@@ -108,7 +174,7 @@ export class Conversation {
         this.reply(`I heard ${this.describeValue(this.verify.field, n)}. Is that correct?`, "clarification");
         return;
       }
-      if (p.confirm === "YES" && this.verify.value !== undefined) {
+      if (p.confirm === "YES" && this.verify.value !== undefined && !opts.bargeIn) {
         (this.draft as unknown as Record<string, number>)[this.verify.field] = this.verify.value;
         this.verified.add(this.verify.field); this.verify = null;
         await this.process(); return;
@@ -119,12 +185,16 @@ export class Conversation {
 
     for (const n of opts.uncertainNumbers ?? []) this.uncertain.add(n);
 
-    // 3. Answering a clarification question, or a new command?
+    // 3. Answering a clarification question, correcting the last attempt, or a new command?
     if (this.draft && this.ask) {
       const answersAction = this.ask.slot === "action" && (p.action === "BUY" || p.action === "SELL");
       const isNew = !answersAction && ((p.action && p.action !== "MODIFY" && (p.instrumentText || p.action === "QUERY")) || false);
       if (isNew) { this.reset(); this.draft = p; }
       else { p = this.answerSlot(this.ask, p, text); this.ask = null; this.draft = mergeIntent(this.draft, p); }
+    } else if (this.last && this.last.outcome !== "placed" && this.isCorrection(p)) {
+      // "please one quantity", "instead of 24, 1 lot": fix the order that was just blocked or cancelled.
+      const base = this.last.draft;
+      this.reset(); this.draft = this.applyCorrection(base, p);
     } else {
       this.reset();
       this.draft = p;
@@ -147,6 +217,59 @@ export class Conversation {
     await this.process();
   }
 
+  /** Long-term memory set by voice: "always intraday", "default market", "clear defaults". */
+  private handlePreference(t: string): boolean {
+    if (/\b(clear|remove|reset|forget)\b.*\bdefaults?\b/.test(t) || /\bno defaults?\b/.test(t)) {
+      this.d.prefs.set({});
+      this.reply("Done. I'll ask for product and order type every time.", "completed");
+      return true;
+    }
+    if (!/\b(always|default|hamesha)\b/.test(t)) return false;
+    const prefs: TradingPrefs = { ...this.d.prefs.get() };
+    const said: string[] = [];
+    if (/\b(intraday|mis)\b/.test(t)) { prefs.product = "MIS"; said.push("intraday"); }
+    else if (/\b(delivery|carry|nrml|cnc|overnight|positional)\b/.test(t)) { prefs.product = "CARRY"; said.push("delivery or carry forward"); }
+    if (/\bmarket\b/.test(t)) { prefs.orderType = "MARKET"; said.push("market orders"); }
+    else if (/\blimit\b/.test(t)) { delete prefs.orderType; said.push("asking for a limit price"); }
+    if (!said.length) return false;
+    this.d.prefs.set(prefs);
+    this.reply(`Got it. When you don't say, I'll use ${said.join(" and ")}. Say "clear defaults" to undo.`, "completed");
+    return true;
+  }
+
+  /** True when the transcript is mostly the sentence Buddy was just speaking (echo from the speakers). */
+  private isEcho(text: string): boolean {
+    if (this.now() - this.lastReply.at > 20_000) return false;
+    const said = new Set(normalize(this.lastReply.text).tokens);
+    const heard = normalize(text).tokens;
+    if (heard.length === 0) return true;
+    const overlap = heard.filter((w) => said.has(w)).length / heard.length;
+    return overlap >= 0.6;
+  }
+
+  /** A follow-up that changes details of the current order rather than starting a new one. */
+  private isCorrection(p: ParsedIntent): boolean {
+    if (p.confirm) return false;
+    if (p.action && p.action !== "MODIFY") {
+      // "buy 1 lot" right after a blocked buy, with no instrument named, is still a correction.
+      if (p.instrumentText) return false;
+      if (p.action !== "BUY" && p.action !== "SELL") return false;
+    }
+    if (p.instrumentText && !this.d.resolver().isUnknown(p.instrumentText)) return false;
+    return p.quantity !== undefined || p.unit !== undefined || p.price !== undefined || p.product !== undefined ||
+      p.orderType !== undefined || p.expiryText !== undefined || p.strike !== undefined || p.optionType !== undefined;
+  }
+
+  /** Apply a correction on top of a remembered order. Changing what the instrument is forgets the resolved symbol. */
+  private applyCorrection(base: ParsedIntent, p: ParsedIntent): ParsedIntent {
+    const change: ParsedIntent = { ...p };
+    delete change.action; delete change.reference;
+    const out = mergeIntent(base, change);
+    out.action = base.action;
+    if (p.strike !== undefined || p.optionType || p.expiryText || p.kind || p.instrumentText) delete out.symbol;
+    return out;
+  }
+
   /** A fragment counts as part of an order only if it names a real instrument or has option/strike/unit details. Random chatter does not. */
   private looksLikeOrder(d: ParsedIntent): boolean {
     if (d.optionType || d.strike !== undefined || d.unit === "LOTS" || d.kind) return true;
@@ -166,7 +289,7 @@ export class Conversation {
         const opt = ask.options?.find((o) => t.some((w) => w.length >= 3 && (o.label.toLowerCase().includes(w) || o.value.toLowerCase().includes(w))));
         if (opt) out.instrumentText = opt.value;
         else if (!out.instrumentText) out.instrumentText = t.join(" ");
-        delete out.quantity; delete out.unit;
+        if (out.unit === undefined) delete out.quantity;
         break;
       }
       case "action":
@@ -191,21 +314,21 @@ export class Conversation {
         const byDay = day !== undefined ? ask.options?.find((o) => Number(o.value.slice(8, 10)) === day) : undefined;
         const chosen = byOrd ?? byDay;
         if (chosen) out.expiryText = chosen.label.toLowerCase();
-        delete out.quantity; delete out.unit;
+        if (out.unit === undefined) delete out.quantity;
         break;
       }
       case "strike":
-        if (out.strike === undefined && p.numbers[0] !== undefined) out.strike = p.numbers[0];
-        delete out.quantity; delete out.unit;
+        if (out.strike === undefined && p.quantity !== undefined && p.unit === undefined) out.strike = p.quantity;
+        if (out.unit === undefined) delete out.quantity;
         break;
       case "orderType":
-        if (out.price === undefined && p.numbers[0] !== undefined && !t.includes("market")) { out.price = p.numbers[0]; out.orderType = "LIMIT"; }
+        if (out.price === undefined && p.quantity !== undefined && p.unit === undefined && !t.includes("market")) { out.price = p.quantity; out.orderType = "LIMIT"; }
         if (t.includes("limit") && out.price === undefined) out.orderType = "LIMIT";
-        delete out.quantity; delete out.unit;
+        if (out.unit === undefined) delete out.quantity;
         break;
       case "price":
-        if (p.numbers[0] !== undefined) { out.price = p.numbers[0]; out.orderType = "LIMIT"; }
-        delete out.quantity; delete out.unit;
+        if (p.price !== undefined || (p.quantity !== undefined && p.unit === undefined)) { out.price = p.price ?? p.quantity; out.orderType = "LIMIT"; }
+        if (out.unit === undefined) delete out.quantity;
         break;
       case "slTrigger":
         if (p.numbers[0] !== undefined) out.slTrigger = p.numbers[0];
@@ -241,7 +364,8 @@ export class Conversation {
 
   private async contextSummary(): Promise<string> {
     const pos = (await this.d.broker().positions()).filter((p) => p.quantity !== 0).map((p) => p.tradingsymbol);
-    return `last instrument: ${this.ctx.symbol ?? "none"}; last action: ${this.ctx.lastAction ?? "none"}; open positions: ${pos.join(", ") || "none"}`;
+    const recent = this.turns.slice(-6).map((t) => `${t.who}: ${t.text}`).join(" / ");
+    return `last instrument: ${this.ctx.symbol ?? "none"}; last action: ${this.ctx.lastAction ?? "none"}; open positions: ${pos.join(", ") || "none"}; recent turns: ${recent}`;
   }
 
   private describeValue(field: string, n: number): string {
@@ -411,10 +535,14 @@ export class Conversation {
     const fno = ins.instrumentType !== "EQ";
     this.d.market().watch([ins.tradingsymbol]);
 
-    let product = d.product;
+    const prefs = this.d.prefs.get();
+    let product = d.product ?? (prefs.product === "MIS" ? "MIS" : prefs.product === "CARRY" ? (fno ? "NRML" : "CNC") : undefined);
     if (product === "CNC" && fno) product = "NRML";
     if (product === "NRML" && !fno) product = "CNC";
+    d.symbol = ins.tradingsymbol;
     if (!product) return this.askUser({ slot: "product", question: fno ? "Intraday or carry forward?" : "Intraday or delivery?" });
+    d.product = product;
+    if (!d.orderType && prefs.orderType) d.orderType = prefs.orderType;
     if (!d.orderType) return this.askUser({ slot: "orderType", question: "Market or limit?" });
     if (d.orderType === "LIMIT" && d.price === undefined) return this.askUser({ slot: "price", question: "At what price?" });
     if (d.quantity === undefined) return this.askUser({ slot: "quantity", question: fno ? "How many lots?" : "How many shares?" });
@@ -472,18 +600,21 @@ export class Conversation {
       product, value: Math.round(decision.orderValue), needsConfirm: decision.verdict === "CONFIRM", reason: decision.reasons.join(" "),
     };
     this.d.audit("risk", { req: { ...req, instrument: ins.tradingsymbol }, decision });
+    const memory: ParsedIntent = { ...d, symbol: ins.tradingsymbol, product };
     this.reset();
     if (decision.verdict === "BLOCK") {
       this.d.send({ type: "orderCard", card: null });
-      return this.reply(`I can't place this. ${decision.reasons.join(" ")}`, "error");
+      this.last = { draft: memory, at: this.now(), outcome: "blocked" };
+      return this.reply(`I can't place this. ${decision.reasons.join(" ")} You can change it, for example "make it 1 lot".`, "error");
     }
     if (decision.verdict === "CONFIRM") {
       const high = decision.reasons.some((r) => r.includes("confirmation threshold"));
-      this.pending = { kind: "place", req, ltp, card, expires: this.now() + CONFIRM_WINDOW_MS, requireQty: high ? qty : undefined, say: summary };
+      this.pending = { kind: "place", req, ltp, card, expires: this.now() + CONFIRM_WINDOW_MS, requireQty: high ? qty : undefined, say: summary, draft: memory };
       this.d.send({ type: "orderCard", card });
       return this.reply(`${summary} ${decision.reasons.join(" ")} Say ${high ? `confirm ${qty}` : "confirm"}.`, "clarification");
     }
     this.d.send({ type: "orderCard", card });
+    this.last = { draft: memory, at: this.now(), outcome: "placed" };
     await this.execute(req, summary);
   }
 
@@ -492,7 +623,7 @@ export class Conversation {
     const qty = req.lots !== null ? `${req.lots} lot${req.lots === 1 ? "" : "s"} (${req.quantity} quantity)` : `${req.quantity} share${req.quantity === 1 ? "" : "s"}`;
     const how = req.orderType === "SL-M" ? `${req.side === "SELL" ? "sell" : "buy"} at market if price hits ${inr(req.triggerPrice ?? 0)}` : req.orderType === "LIMIT" ? `limit ${inr(req.price ?? 0)}` : `market, now ${inr(ltp)}`;
     const product = req.product === "MIS" ? "intraday" : req.product === "CNC" ? "delivery" : "carry forward";
-    return `${verb} ${qty} of ${req.instrument.tradingsymbol}, ${how}, ${product}.`;
+    return `${verb} ${qty} of ${displayName(req.instrument)}, ${how}, ${product}.`;
   }
 
   private async confirmPending(p: ParsedIntent) {
@@ -519,6 +650,7 @@ export class Conversation {
       this.pending = { ...pend, ltp: now, expires: this.now() + CONFIRM_WINDOW_MS, say: summary };
       this.reply(`The price moved to ${inr(now)}. ${summary} Say confirm again.`, "clarification"); return;
     }
+    this.last = { draft: pend.draft, at: this.now(), outcome: "placed" };
     await this.execute(pend.req, pend.say);
   }
 
@@ -556,6 +688,8 @@ export class Conversation {
 
   private describeResult(o: Order, summary: string): string {
     const verb = o.side === "BUY" ? "Bought" : "Sold";
+    const known = this.d.resolver().get(o.tradingsymbol);
+    o = { ...o, tradingsymbol: known ? displayName(known) : prettySymbol(o.tradingsymbol) };
     switch (o.status) {
       case "COMPLETE": return `Done. ${verb} ${o.filledQuantity} ${o.tradingsymbol} at ${inr(o.averagePrice)}.`;
       case "PARTIAL": return `Partially filled: ${o.filledQuantity} of ${o.quantity} ${o.tradingsymbol} at ${inr(o.averagePrice)}. The rest is open.`;
@@ -569,5 +703,10 @@ export class Conversation {
 
   /** Button presses from the order card. */
   async confirmButton() { if (this.pending) await this.confirmPending({ numbers: this.pending.kind === "place" && this.pending.requireQty ? [this.pending.requireQty] : [], source: "RULES", raw: "button", confirm: "YES" }); }
-  cancelButton() { if (this.pending) { this.pending = null; this.d.send({ type: "orderCard", card: null }); this.reply("Cancelled. Nothing was placed.", "completed"); } }
+  cancelButton() {
+    if (this.pending) {
+      if (this.pending.kind === "place") this.last = { draft: this.pending.draft, at: this.now(), outcome: "cancelled" };
+      this.pending = null; this.d.send({ type: "orderCard", card: null }); this.reply("Cancelled. Nothing was placed.", "completed");
+    } else if (this.draft) { this.reset(); this.reply("Okay, dropped that order.", "completed"); }
+  }
 }

@@ -74,6 +74,12 @@ export class InstrumentResolver {
     return [...Object.keys(INDEX_ALIASES), ...this.equities.slice(0, 60).map((e) => e.name.split(" ")[0]!.toLowerCase())];
   }
 
+  /** True when the words name no instrument at all (not even a fuzzy candidate). */
+  isUnknown(text: string): boolean {
+    const m = this.matchUnderlying(text);
+    return "ask" in m && m.ask.kind === "ask" && !m.ask.options;
+  }
+
   /** Map spoken instrument words to an underlying symbol, or a question. */
   matchUnderlying(text: string): { symbol: string } | { ask: Resolution } {
     const q = text.trim().toLowerCase();
@@ -135,6 +141,7 @@ export class InstrumentResolver {
   }
 
   resolve(intent: ParsedIntent): Resolution {
+    if (intent.symbol) { const known = this.get(intent.symbol); if (known) return { kind: "instrument", instrument: known }; }
     if (!intent.instrumentText) return { kind: "ask", slot: "instrument", question: "Which instrument?" };
     const matched = this.matchUnderlying(intent.instrumentText);
     if ("ask" in matched) return matched.ask;

@@ -46,6 +46,33 @@ export interface ParsedIntent {
   repeatedNumber?: boolean;
   source: "RULES" | "CLAUDE";
   raw: string;
+  /** Exact instrument already resolved earlier in the conversation (working memory). */
+  symbol?: string;
+}
+
+/** Defaults the trader set by voice ("always intraday", "default market"). Used only when they don't say it. */
+export interface TradingPrefs { product?: "MIS" | "CARRY"; orderType?: "MARKET" }
+
+const MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+const cap = (m: string) => m.charAt(0) + m.slice(1).toLowerCase();
+
+/** Human name for an instrument: "NIFTY 24000 CE · 1 Dec", "NIFTY Dec FUT", "RELIANCE". */
+export function displayName(ins: Instrument): string {
+  if (ins.instrumentType === "EQ") return ins.tradingsymbol;
+  const d = ins.expiry ? `${Number(ins.expiry.slice(8, 10))} ${cap(MONTHS[Number(ins.expiry.slice(5, 7)) - 1] ?? "")}` : "";
+  if (ins.instrumentType === "FUT") return `${ins.name} ${d} FUT`.replace(/\s+/g, " ");
+  return `${ins.name} ${ins.strike} ${ins.instrumentType}${d ? ` · ${d}` : ""}`;
+}
+
+/** Same idea from a symbol alone (UI tables): handles demo and Kite monthly formats, otherwise returns the symbol. */
+export function prettySymbol(sym: string): string {
+  const demo = sym.match(/^([A-Z&-]+?)(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{2})(\d+)(CE|PE)$/);
+  if (demo) return `${demo[1]} ${demo[5]} ${demo[6]} · ${Number(demo[4])} ${cap(demo[3]!)}`;
+  const monthly = sym.match(/^([A-Z&-]+?)(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d+)(CE|PE)$/);
+  if (monthly) return `${monthly[1]} ${monthly[4]} ${monthly[5]} · ${cap(monthly[3]!)}`;
+  const fut = sym.match(/^([A-Z&-]+?)(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)FUT$/);
+  if (fut) return `${fut[1]} ${cap(fut[3]!)} FUT`;
+  return sym;
 }
 
 export interface OrderRequest {
@@ -158,12 +185,14 @@ export type ServerMessage =
   | { type: "pnl"; realised: number; unrealised: number; total: number; margins: Margins }
   | { type: "health"; health: HealthStatus }
   | { type: "ticks"; ticks: Record<string, number> }
-  | { type: "risk"; settings: RiskSettings; dailyLossUsed: number };
+  | { type: "risk"; settings: RiskSettings; dailyLossUsed: number }
+  /** Working memory made visible: the order being built and what is still missing. */
+  | { type: "draft"; text: string | null };
 
 /** Messages the browser sends to the server. */
 export type ClientMessage =
-  | { type: "text"; text: string; source?: "voice" | "text" }
-  | { type: "audio"; wavBase64: string }
+  | { type: "text"; text: string; source?: "voice" | "text"; bargeIn?: boolean }
+  | { type: "audio"; wavBase64: string; bargeIn?: boolean }
   | { type: "confirm" }
   | { type: "cancel" }
   | { type: "mic"; on: boolean }

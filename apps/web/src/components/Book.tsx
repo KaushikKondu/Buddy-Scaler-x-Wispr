@@ -23,7 +23,7 @@ export function Book() {
                 const total = p.realised + p.unrealised;
                 return (
                   <tr key={`${p.tradingsymbol}:${p.product}`} className={p.quantity === 0 ? "closed" : ""}>
-                    <td className="name"><b title={p.tradingsymbol}>{prettySymbol(p.tradingsymbol)}</b><small>{p.exchange} · {p.product === "MIS" ? "Intraday" : p.product === "CNC" ? "Delivery" : "Carry"}{p.stopLoss !== null && <> · <span className="sl">SL {inr(p.stopLoss)}</span></>}</small></td>
+                    <td className="name"><b title={p.tradingsymbol}>{prettySymbol(p.tradingsymbol).split(" · ")[0]}</b><small>{prettySymbol(p.tradingsymbol).split(" · ")[1] ? `${prettySymbol(p.tradingsymbol).split(" · ")[1]} · ` : ""}{p.exchange} · {p.product === "MIS" ? "Intraday" : p.product === "CNC" ? "Delivery" : "Carry"}{p.stopLoss !== null && <> · <span className="sl">SL {inr(p.stopLoss)}</span></>}</small></td>
                     <td className="r">{p.quantity}</td>
                     <td className="r">{inr(p.averagePrice)}<small>{inr(p.ltp)}</small></td>
                     <td className={`r strong ${pnlClass(total)}`}>{signed(total)}</td>

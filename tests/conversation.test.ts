@@ -7,6 +7,7 @@ import { loadConfig } from "../apps/server/src/config.js";
 import { interpretWhisper } from "../apps/server/src/speech/whisper.js";
 import { toIntent } from "../apps/server/src/nlu/claude.js";
 import type { DemoMarket } from "../apps/server/src/market/demo.js";
+import { parseCommand as parseIntent } from "@buddy/nlu";
 
 let dir: string;
 let ctx: Awaited<ReturnType<typeof buildApp>>;
@@ -47,7 +48,7 @@ describe("voice-to-order flow (paper, demo market)", () => {
   it("asks for expiry, converts lots with the real lot size", async () => {
     expect(await say("Nifty ka 24000 CE ke 2 lots le lo intraday market")).toMatch(/Which expiry/);
     const r = await say("first");
-    expect(r).toMatch(/Bought 150 NIFTY\w+24000CE/); // 2 lots x 75 from the instrument master
+    expect(r).toMatch(/Bought 150 NIFTY 24000 CE · \d+ \w+/); // 2 lots x 75 from the instrument master
   });
 
   it("follow-up 'make that 1 lot instead' adjusts the filled position after confirmation", async () => {
@@ -166,6 +167,60 @@ describe("real voice sessions (fragments and mishearings)", () => {
   });
   it("random chatter still never becomes an order", async () => {
     expect(await say("arre yaar chai le aao")).toMatch(/didn't understand/);
+  });
+});
+
+describe("memory layers", () => {
+  it("remembers a blocked order so a correction can fix it", async () => {
+    await say("buy nifty 24000 ce 24 lots carry forward market");
+    expect(await say("first")).toMatch(/can't place this.*make it 1 lot/);
+    expect(await say("instead of 24 by 1 lot")).toMatch(/Bought 75 NIFTY 24000 CE/);
+  });
+  it("'please one quantity' after a block keeps the instrument and asks for a valid lot", async () => {
+    await say("buy nifty 24000 ce 24 lots carry forward market");
+    await say("first");
+    expect(await say("please one quantity")).toMatch(/multiple of the lot size, 75/);
+    expect(await say("1 lot")).toMatch(/Bought 75 NIFTY/);
+  });
+  it("'the instrument I already told' falls back to memory instead of searching for it", async () => {
+    await say("buy nifty 24000 ce 24 lots carry forward market");
+    await say("first");
+    expect(await say("the instrument I already told, instead of 24 by 1 lot")).toMatch(/Bought 75 NIFTY/);
+  });
+  it("corrects an order that is waiting for confirmation", async () => {
+    expect(await say("buy 100 shares reliance delivery market")).toMatch(/Say confirm 100/);
+    expect(await say("make it 10 shares")).toMatch(/Bought 10 RELIANCE/);
+  });
+  it("after cancelling, 'make it 1 lot' re-proposes the same order", async () => {
+    expect(await say("buy 10 lots nifty 24000 ce intraday market this week")).toMatch(/confirm/i);
+    expect(await say("no")).toMatch(/Cancelled/);
+    expect(await say("make it 1 lot")).toMatch(/Bought 75 NIFTY 24000 CE/);
+  });
+  it("voice defaults (long-term memory) skip questions until cleared", async () => {
+    expect(await say("always intraday and market")).toMatch(/intraday and market orders/);
+    expect(await say("buy 10 shares reliance")).toMatch(/Bought 10 RELIANCE/);
+    await say("clear defaults");
+    expect(await say("buy 10 shares reliance")).toMatch(/Intraday or delivery/);
+  });
+  it("'by' in the middle of a sentence is not 'buy'", () => {
+    expect(parseIntent("instead of 24 by 1 lot")).toMatchObject({ action: "MODIFY", quantity: 1, unit: "LOTS" });
+  });
+});
+
+describe("interrupting (barge-in)", () => {
+  it("drops Buddy's own words picked up while it was speaking", async () => {
+    expect(await say("buy 10 shares reliance")).toMatch(/Intraday or delivery/);
+    const echo = await ctx.app.inject({ method: "POST", url: "/api/command-test", payload: {} });
+    expect(echo.statusCode).toBe(404);
+    await ctx.conversation.handle("intraday or delivery", { bargeIn: true });
+    expect(await say("delivery")).toMatch(/Market or limit/); // the echo did not count as an answer
+  });
+  it("never accepts a confirmation spoken over Buddy", async () => {
+    await say("buy 100 shares reliance delivery market");
+    const replies: string[] = [];
+    await ctx.conversation.handle("confirm 100", { bargeIn: true });
+    expect(await say("confirm 100")).toMatch(/Bought 100 RELIANCE/);
+    void replies;
   });
 });
 

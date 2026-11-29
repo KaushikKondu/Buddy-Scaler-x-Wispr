@@ -5,8 +5,8 @@ const BUY = new Set(["buy", "kharido", "kharid", "kharidna", "lelo", "lena", "lo
 const SELL = new Set(["sell", "becho", "bech", "bechna", "short"]);
 const EXIT = new Set(["exit", "nikalo", "nikal", "close", "squareoff"]);
 const CANCEL = new Set(["cancel", "hatao"]);
-const MODIFY = new Set(["make", "change", "modify", "instead", "move", "badlo", "update"]);
-const REFERENCE = new Set(["it", "that", "isko", "usko", "isse", "use", "ise", "same"]);
+const MODIFY = new Set(["make", "change", "modify", "instead", "move", "badlo", "update", "jagah", "replace", "correction"]);
+const REFERENCE = new Set(["it", "that", "isko", "usko", "isse", "use", "ise", "same", "wahi", "wohi", "previous", "pichla", "pehle"]);
 const YES = new Set(["yes", "haan", "ha", "han", "confirm", "confirmed", "ok", "okay", "correct", "sahi", "yep", "yeah"]);
 const NO = new Set(["no", "nahi", "nahin", "nope", "mat", "galat", "wrong"]);
 
@@ -36,6 +36,8 @@ const FILLERS = new Set([
   "option", "options", "future", "futures", "fut", "etf", "expiry", "weekly", "monthly", "week", "next", "this", "current",
   "instead", "make", "change", "modify", "move", "update", "badlo", "set", "lagado", "rakho", "rakh", "tak", "till",
   "have", "has", "got", "many", "left", "bacha", "remaining", "karna", "money", "mere_paas", "paas", "kar_do",
+  "instrument", "already", "told", "said", "bola", "bataya", "maine", "jo", "tha", "thi", "wala", "one_more", "again", "phir", "se",
+  "jagah", "replace", "correction", "sorry", "no", "i", "meant", "mean", "matlab", "actually", "just", "only", "sirf",
 ]);
 
 function isNum(t: string | undefined): t is string {

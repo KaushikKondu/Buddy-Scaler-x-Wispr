@@ -48,6 +48,7 @@ function handle(m: ServerMessage) {
       if (m.speak) speak(m.text);
       break;
     case "orderCard": s.set({ card: m.card }); break;
+    case "draft": s.set({ draftText: m.text }); break;
     case "positions": s.set({ positions: m.positions }); break;
     case "orders": s.set({ orders: m.orders }); break;
     case "pnl": s.set({ pnl: { realised: m.realised, unrealised: m.unrealised, total: m.total, margins: m.margins } }); break;

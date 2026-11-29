@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { WebSocket } from "ws";
-import type { ClientMessage, HealthStatus, RiskSettings, ServerMessage } from "@buddy/shared";
+import type { ClientMessage, HealthStatus, RiskSettings, ServerMessage, TradingPrefs } from "@buddy/shared";
 import { InstrumentResolver } from "@buddy/nlu";
 import { PaperBroker, type Broker } from "@buddy/broker";
 import { loadConfig, type Config } from "./config.js";
@@ -32,7 +32,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? "info", redact: ["req.headers.authorization", "*.apiKey", "*.api_secret", "*.access_token"] } });
 
   // ---- state ----
-  let settings: { risk: RiskSettings | null } = { risk: null };
+  let settings: { risk: RiskSettings | null; prefs?: TradingPrefs } = { risk: null };
   if (existsSync(settingsFile)) { try { settings = JSON.parse(readFileSync(settingsFile, "utf8")); } catch { /* start fresh */ } }
   const saveSettings = () => writeFileSync(settingsFile, JSON.stringify(settings, null, 2));
   let killSwitch = false;
@@ -107,6 +107,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     killSwitch: { get: () => killSwitch, set: (on) => { killSwitch = on; } },
     claude: { get ready() { return claude.ready; }, parse: (t, c) => claude.parse(t, c) },
     send, refresh, audit,
+    prefs: { get: () => settings.prefs ?? {}, set: (p) => { settings.prefs = p; saveSettings(); } },
     liveGate: async () => {
       if (mode !== "LIVE") return null;
       if (!cfg.ALLOW_LIVE) return "ALLOW_LIVE is not enabled.";
@@ -139,7 +140,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   app.get("/api/state", async () => {
     const b = broker();
     const [positions, orders, margins] = await Promise.all([b.positions(), b.orders(), b.margins()]);
-    return { health: await health(), positions, orders, margins, risk: settings.risk, demoRisk: DEMO_RISK, killSwitch };
+    return { health: await health(), positions, orders, margins, risk: settings.risk, demoRisk: DEMO_RISK, killSwitch, prefs: settings.prefs ?? {} };
   });
 
   app.post<{ Body: { text?: string } }>("/api/command", async (req) => {
@@ -226,7 +227,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
         switch (msg.type) {
           case "text":
             send({ type: "transcript", text: msg.text.slice(0, 500), source: msg.source ?? "text" });
-            await conversation.handle(msg.text.slice(0, 500));
+            await conversation.handle(msg.text.slice(0, 500), { bargeIn: msg.bargeIn });
             break;
           case "audio": {
             send({ type: "state", state: "processing" });
@@ -240,7 +241,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
               break;
             }
             send({ type: "transcript", text: tr.text, source: "voice" });
-            await conversation.handle(tr.text, { uncertainNumbers: tr.uncertainNumbers });
+            await conversation.handle(tr.text, { uncertainNumbers: tr.uncertainNumbers, bargeIn: msg.bargeIn });
             break;
           }
           case "confirm": await conversation.confirmButton(); break;

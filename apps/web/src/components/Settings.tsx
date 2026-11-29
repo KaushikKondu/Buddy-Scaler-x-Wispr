@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { englishVoices, speak } from "../audio";
+import { save } from "../store";
 import type { RiskSettings } from "@buddy/shared";
 import { useBuddy } from "../store";
 import { api } from "../format";
@@ -18,7 +20,17 @@ const FIELDS: Array<[keyof RiskSettings, string, string]> = [
 
 export function Settings({ onClose, demoRisk }: { onClose: () => void; demoRisk: RiskSettings | null }) {
   const { risk, riskConfigured, health, set } = useBuddy();
-  const [tab, setTab] = useState<"risk" | "broker" | "mode">(riskConfigured ? "broker" : "risk");
+  const [tab, setTab] = useState<"risk" | "voice" | "broker" | "mode">(riskConfigured ? "voice" : "risk");
+  const { voiceURI, bargeIn } = useBuddy();
+  const [voices, setVoices] = useState<SpeechSynthesisVoice[]>(() => englishVoices());
+  useEffect(() => {
+    const synth = window.speechSynthesis;
+    if (!synth) return;
+    const update = () => setVoices(englishVoices());
+    synth.addEventListener?.("voiceschanged", update);
+    update();
+    return () => synth.removeEventListener?.("voiceschanged", update);
+  }, []);
   const [form, setForm] = useState<Record<string, string>>({});
   const [restricted, setRestricted] = useState("");
   const [shorting, setShorting] = useState(false);
@@ -60,8 +72,24 @@ export function Settings({ onClose, demoRisk }: { onClose: () => void; demoRisk:
           <button className="icon" onClick={onClose} aria-label="Close"><CloseIcon /></button>
         </div>
         <div className="tabs" role="tablist">
-          {(["risk", "broker", "mode"] as const).map((t) => <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? "active" : ""} onClick={() => { setTab(t); setMsg(null); }}>{t === "risk" ? "Risk limits" : t === "broker" ? "Connections" : "Trading mode"}</button>)}
+          {(["risk", "voice", "broker", "mode"] as const).map((t) => <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? "active" : ""} onClick={() => { setTab(t); setMsg(null); }}>{t === "risk" ? "Risk limits" : t === "voice" ? "Voice" : t === "broker" ? "Connections" : "Trading mode"}</button>)}
         </div>
+        {tab === "voice" && (
+          <div className="form">
+            <p className="lead">Pick the voice Buddy speaks with. Voices marked Premium or Enhanced sound the most natural.</p>
+            <label className="wide"><span>Voice</span>
+              <select value={voiceURI ?? voices[0]?.voiceURI ?? ""} onChange={(e) => { set({ voiceURI: e.target.value }); save("buddy.voice", e.target.value); }}>
+                {voices.length === 0 && <option value="">Default system voice</option>}
+                {voices.map((v) => <option key={v.voiceURI} value={v.voiceURI}>{v.name} ({v.lang})</option>)}
+              </select>
+            </label>
+            <div className="row"><button className="ghost" onClick={() => speak("Bought 2 lots of Nifty 24000 call at ₹182.50. Your stop loss is at ₹150.", true)}>Preview voice</button></div>
+            <p className="muted small">On a Mac you can add more natural voices: System Settings → Accessibility → Spoken Content → System voice → Manage Voices, then download an English (India, UK or US) voice marked Premium or Enhanced and reload Buddy.</p>
+            <label className="check"><input type="checkbox" checked={bargeIn} onChange={(e) => { set({ bargeIn: e.target.checked }); save("buddy.bargeIn", e.target.checked); }} /> Let me interrupt Buddy by speaking (works best with headphones)</label>
+            <p className="muted small">If Buddy keeps stopping itself on speakers, turn this off. You can always click "Stop speaking".</p>
+          </div>
+        )}
+
         {tab === "risk" && (
           <div className="form">
             <p className="lead">Every order is checked against these limits by plain code, never by AI. An order that breaks a limit is blocked.</p>

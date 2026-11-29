@@ -95,6 +95,18 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 .status.st-responding i, .status.st-clarification i { background: var(--accent); }
 .status.st-error i { background: var(--down); }
 .hint { font-size: 13px; color: var(--warn); margin-bottom: 10px; }
+.statusrow { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.statusrow .status { margin-bottom: 0; }
+.status small { color: var(--muted); }
+.linkish { margin-left: 10px; font-size: 13px; color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.memory { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 4px 6px 4px 12px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 13px; font-weight: 500; }
+.memory span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.memory button { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; color: var(--accent); flex: none; }
+.memory button svg { width: 14px; height: 14px; }
+.memory button:hover { background: color-mix(in srgb, var(--accent) 15%, transparent); }
+select { font: inherit; font-size: 15px; color: var(--ink); background: var(--card); border: 1px solid var(--line); border-radius: 10px; height: 42px; padding: 0 10px; width: 100%; }
+.form label.wide { grid-template-columns: 120px minmax(0, 1fr); }
+.small { font-size: 13px; }
 .composer form { display: flex; align-items: center; gap: 10px; background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 6px; box-shadow: var(--shadow); }
 .composer input { border: 0; height: 44px; background: transparent; }
 .composer input:focus-visible { outline: none; }

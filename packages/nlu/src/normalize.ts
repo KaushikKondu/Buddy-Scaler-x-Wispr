@@ -2,8 +2,7 @@ import { devanagariToLatin } from "./devanagari.js";
 
 // Common speech-to-text mishearings in a trading context. Keys are matched as whole phrases.
 const MISHEARINGS: Array<[RegExp, string]> = [
-  [/\bby\b/g, "buy"],
-  [/\bbye\b/g, "buy"],
+  [/^\s*(by|bye)\b/, "buy"], // only at the start: "instead of 24 by 1 lot" must not become a buy
   [/\bcell\b/g, "sell"],
   [/\bsale\b/g, "sell"],
   [/\blard\b/g, "lot"],

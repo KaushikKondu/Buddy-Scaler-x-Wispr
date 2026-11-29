@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import type { UiState } from "@buddy/shared";
 import { useBuddy } from "../store";
-import { micOff, micOn } from "../audio";
+import { micOff, micOn, stopSpeaking } from "../audio";
 import { send } from "../socket";
 import { inr, prettySymbol } from "../format";
-import { MicIcon, MicOffIcon, SendIcon } from "./Icons";
+import { CloseIcon, MicIcon, MicOffIcon, SendIcon } from "./Icons";
 
 const LABEL: Record<UiState, string> = {
   idle: "Mic is off", listening: "Listening", processing: "Thinking", responding: "Speaking", clarification: "Waiting for your answer",
@@ -13,7 +13,7 @@ const LABEL: Record<UiState, string> = {
 const EXAMPLES = ["Nifty ka 24000 CE ke 2 lots le lo", "Reliance ke 10 quantity buy karo", "Make that 1 lot instead", "Set my stop loss at 150", "Aaj ka P&L kitna hua?"];
 
 export function Assistant() {
-  const { chat, uiState, micOn: on, micError, card, speaking } = useBuddy();
+  const { chat, uiState, micOn: on, micError, card, speaking, draftText, bargeIn } = useBuddy();
   const [text, setText] = useState("");
   const feed = useRef<HTMLDivElement>(null);
   useEffect(() => { const el = feed.current; if (el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" }); }, [chat.length, card]);
@@ -61,7 +61,15 @@ export function Assistant() {
       </div>
 
       <div className="composer">
-        <div className={`status st-${state}`}><i />{LABEL[state]}</div>
+        <div className="statusrow">
+          <div className={`status st-${state}`}><i />{LABEL[state]}{speaking && <button className="linkish" onClick={stopSpeaking}>Stop speaking</button>}{speaking && on && bargeIn && <small> · or just start talking</small>}</div>
+          {draftText && (
+            <div className="memory" title="What Buddy remembers about the order you're building">
+              <span>{draftText}</span>
+              <button aria-label="Drop this order" onClick={() => send({ type: "cancel" })}><CloseIcon /></button>
+            </div>
+          )}
+        </div>
         {micError && <p className="hint">{micError}</p>}
         <form onSubmit={(e) => { e.preventDefault(); submit(text); }}>
           <button type="button" className={`mic ${on ? "on" : ""} st-${state}`} onClick={() => (on ? micOff() : void micOn())} aria-pressed={on} aria-label={on ? "Turn microphone off" : "Turn microphone on"}>
