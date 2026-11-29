@@ -96,3 +96,5 @@ tr.closed td { opacity: .55; }
 .row { display: flex; gap: 10px; flex-wrap: wrap; }
 .facts { color: var(--muted); font-size: 13px; line-height: 1.8; padding-left: 18px; }
 @keyframes pulse { 50% { opacity: .7; } }
+
+.banner.demo { background: rgba(59,130,246,.10); border-bottom-color: rgba(59,130,246,.35); color: #bfdbfe; font-size: 13px; }

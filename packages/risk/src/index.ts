@@ -1,5 +1,11 @@
 import type { Margins, OrderRequest, Position, RiskSettings } from "@buddy/shared";
 
+/** Example limits for paper trading / demos. Real users set their own in the setup wizard. */
+export const DEMO_RISK: RiskSettings = {
+  maxOrderValue: 500000, maxQuantity: 5000, maxLots: 10, maxLossPerTrade: 10000, dailyLossLimit: 25000,
+  maxOpenPositions: 10, maxMarginUtilisation: 0.8, confirmationThreshold: 100000, restrictedSymbols: [], allowShorting: false,
+};
+
 export type Verdict = "EXECUTE" | "CONFIRM" | "BLOCK";
 
 export interface RiskInput {

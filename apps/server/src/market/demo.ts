@@ -105,7 +105,7 @@ export class DemoMarket implements MarketData {
   private underlyings: Map<string, Underlying>;
   private listeners: Array<(s: string, p: number) => void> = [];
   private watched = new Set<string>();
-  private timer: NodeJS.Timeout | undefined;
+  private timer: ReturnType<typeof setInterval> | undefined;
   private seed: number;
 
   constructor(private clock: () => Date = () => new Date(), seed = 42, tickMs = 1000) {

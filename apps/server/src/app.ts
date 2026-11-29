@@ -18,10 +18,8 @@ import { WhisperClient } from "./speech/whisper.js";
 import { ClaudeFallback } from "./nlu/claude.js";
 import { Conversation } from "./conversation.js";
 
-export const DEMO_RISK: RiskSettings = {
-  maxOrderValue: 500000, maxQuantity: 5000, maxLots: 10, maxLossPerTrade: 10000, dailyLossLimit: 25000,
-  maxOpenPositions: 10, maxMarginUtilisation: 0.8, confirmationThreshold: 100000, restrictedSymbols: [], allowShorting: false,
-};
+import { DEMO_RISK } from "@buddy/risk";
+export { DEMO_RISK };
 
 export interface AppOptions { config?: Config; tickMs?: number; whisperHealth?: boolean; clock?: () => Date }
 
@@ -227,7 +225,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
       try {
         switch (msg.type) {
           case "text":
-            send({ type: "transcript", text: msg.text.slice(0, 500), source: "text" });
+            send({ type: "transcript", text: msg.text.slice(0, 500), source: msg.source ?? "text" });
             await conversation.handle(msg.text.slice(0, 500));
             break;
           case "audio": {

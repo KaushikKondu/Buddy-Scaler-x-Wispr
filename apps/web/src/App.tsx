@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { RiskSettings } from "@buddy/shared";
 import { useBuddy } from "./store";
-import { connect } from "./socket";
+import { DEMO, connect } from "./socket";
 import { api } from "./format";
 import { TopBar } from "./components/TopBar";
 import { Conversation } from "./components/Conversation";
@@ -25,6 +25,11 @@ export function App() {
   return (
     <div className="app">
       <TopBar onSettings={() => setOpen(true)} />
+      {DEMO && (
+        <div className="banner demo">
+          Web demo: Buddy's real parser, risk engine and paper broker running in your browser on simulated prices. Type commands (voice works in the Docker version).
+        </div>
+      )}
       {!riskConfigured && (
         <div className="banner">
           Set your risk limits before trading — orders are blocked until you do.

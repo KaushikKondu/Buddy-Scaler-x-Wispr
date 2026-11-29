@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { RiskSettings } from "@buddy/shared";
 import { useBuddy } from "../store";
 import { api } from "../format";
+import { DEMO } from "../socket";
 
 const FIELDS: Array<[keyof RiskSettings, string, string]> = [
   ["maxOrderValue", "Maximum order value", "₹"],
@@ -76,7 +77,13 @@ export function Settings({ onClose, demoRisk }: { onClose: () => void; demoRisk:
           </div>
         )}
 
-        {tab === "broker" && (
+        {tab === "broker" && DEMO && (
+          <div className="form">
+            <p>Broker keys can't be added in the web demo. It always runs paper trading on simulated prices.</p>
+            <p className="muted">Run the Docker version (<code>docker compose up --build</code>) to connect Zerodha Kite, Claude and local Whisper speech-to-text.</p>
+          </div>
+        )}
+        {tab === "broker" && !DEMO && (
           <div className="form">
             <p className="muted">All optional. Without keys Buddy runs on demo market data in paper mode. You can also set these in <code>.env</code>.</p>
             <label><span>Kite API key</span><input value={keys.kiteApiKey} onChange={(e) => setKeys({ ...keys, kiteApiKey: e.target.value })} autoComplete="off" /><em /></label>

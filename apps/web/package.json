@@ -6,20 +6,26 @@
   "scripts": {
     "dev": "vite",
     "build": "node scripts/copy-vad-assets.mjs && tsc --noEmit -p . && vite build",
-    "typecheck": "tsc --noEmit -p ."
+    "typecheck": "tsc --noEmit -p .",
+    "build:demo": "tsc --noEmit -p . && vite build --mode demo"
   },
   "dependencies": {
     "@buddy/shared": "workspace:*",
     "@ricky0123/vad-web": "^0.0.24",
     "react": "^18.3.0",
     "react-dom": "^18.3.0",
-    "zustand": "^5.0.0"
+    "zustand": "^5.0.0",
+    "@buddy/nlu": "workspace:*",
+    "@buddy/risk": "workspace:*",
+    "@buddy/broker": "workspace:*",
+    "fuse.js": "^7.0.0"
   },
   "devDependencies": {
     "@types/react": "^18.3.0",
     "@types/react-dom": "^18.3.0",
     "@vitejs/plugin-react": "^4.3.0",
     "typescript": "^5.6.0",
-    "vite": "^5.4.0"
+    "vite": "^5.4.0",
+    "vite-plugin-singlefile": "^2.3.4"
   }
 }

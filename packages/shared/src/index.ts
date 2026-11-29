@@ -162,7 +162,7 @@ export type ServerMessage =
 
 /** Messages the browser sends to the server. */
 export type ClientMessage =
-  | { type: "text"; text: string }
+  | { type: "text"; text: string; source?: "voice" | "text" }
   | { type: "audio"; wavBase64: string }
   | { type: "confirm" }
   | { type: "cancel" }

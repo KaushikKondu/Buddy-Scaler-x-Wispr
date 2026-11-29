@@ -1,8 +1,39 @@
-import { MicVAD } from "@ricky0123/vad-web";
+import type { MicVAD } from "@ricky0123/vad-web";
 import { useBuddy } from "./store";
-import { send } from "./socket";
+import { DEMO, send } from "./socket";
 
 let vad: MicVAD | null = null;
+// Web demo only: the browser's own speech recognition stands in for local Whisper.
+type Rec = { lang: string; continuous: boolean; interimResults: boolean; start(): void; stop(): void; abort(): void;
+  onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }> }) => void) | null;
+  onerror: ((e: { error: string }) => void) | null; onend: (() => void) | null };
+let rec: Rec | null = null;
+let recPaused = false;
+
+function demoMicOn() {
+  const s = useBuddy.getState();
+  const W = window as unknown as { SpeechRecognition?: new () => Rec; webkitSpeechRecognition?: new () => Rec };
+  const SR = W.SpeechRecognition ?? W.webkitSpeechRecognition;
+  if (!SR) { s.set({ micError: "This browser has no speech recognition here. Type commands instead, or run the Docker version for full voice." }); return; }
+  rec = new SR();
+  rec.lang = "en-IN"; rec.continuous = true; rec.interimResults = false;
+  rec.onresult = (e) => {
+    const r = e.results[e.results.length - 1];
+    if (!r?.isFinal || isSpeaking()) return;
+    const text = r[0]?.transcript?.trim();
+    if (text) send({ type: "text", text, source: "voice" });
+  };
+  rec.onerror = (e) => {
+    if (e.error === "not-allowed" || e.error === "service-not-allowed" || e.error === "audio-capture") {
+      rec = null;
+      useBuddy.getState().set({ micOn: false, uiState: "idle", micError: "The microphone is blocked in this preview. Type commands below, or run the Docker version for full voice." });
+    }
+  };
+  rec.onend = () => { if (rec && useBuddy.getState().micOn && !recPaused) { try { rec.start(); } catch { /* already started */ } } };
+  try { rec.start(); } catch { /* ignore */ }
+  s.set({ micOn: true, micError: null, uiState: "listening" });
+  send({ type: "mic", on: true });
+}
 let stream: MediaStream | null = null;
 let speakingUntil = 0;
 
@@ -29,12 +60,14 @@ function toBase64(bytes: Uint8Array): string {
 }
 
 export async function micOn(): Promise<void> {
+  if (DEMO) { demoMicOn(); return; }
   const s = useBuddy.getState();
   if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
     s.set({ micError: "Microphone needs localhost or HTTPS. Use text input instead." });
     return;
   }
   try {
+    const { MicVAD } = await import("@ricky0123/vad-web");
     stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
     vad = await MicVAD.new({
       stream,
@@ -63,6 +96,7 @@ export async function micOn(): Promise<void> {
 }
 
 export function micOff() {
+  if (rec) { const r = rec; rec = null; try { r.abort(); } catch { /* ignore */ } }
   vad?.pause();
   vad?.destroy();
   vad = null;
@@ -85,11 +119,11 @@ export function speak(text: string) {
   u.lang = u.voice?.lang ?? "en-IN";
   u.rate = 1.05;
   const s = useBuddy.getState();
-  u.onstart = () => { s.set({ speaking: true }); vad?.pause(); };
+  u.onstart = () => { s.set({ speaking: true }); vad?.pause(); if (rec) { recPaused = true; try { rec.abort(); } catch { /* ignore */ } } };
   const done = () => {
     speakingUntil = Date.now() + 300;
     useBuddy.getState().set({ speaking: false });
-    setTimeout(() => { if (useBuddy.getState().micOn) { vad?.start(); const st = useBuddy.getState(); if (["responding", "completed", "error"].includes(st.uiState)) st.set({ uiState: "listening" }); } }, 300);
+    setTimeout(() => { if (rec && recPaused) { recPaused = false; try { rec.start(); } catch { /* ignore */ } } if (useBuddy.getState().micOn) { vad?.start(); const st = useBuddy.getState(); if (["responding", "completed", "error"].includes(st.uiState)) st.set({ uiState: "listening" }); } }, 300);
   };
   u.onend = done;
   u.onerror = done;

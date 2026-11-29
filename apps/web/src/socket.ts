@@ -5,7 +5,20 @@ import { speak } from "./audio";
 let ws: WebSocket | null = null;
 let retry = 0;
 
+export const DEMO = import.meta.env.VITE_DEMO === "1";
+type Local = { receive: (m: ClientMessage) => Promise<void>; api: (path: string, body?: unknown) => Promise<unknown> };
+let localReady: Promise<Local> | null = null;
+/** In the web demo the backend runs in the page instead of behind a WebSocket. */
+export function local(): Promise<Local> | null { return localReady; }
+
 export function connect() {
+  if (DEMO) {
+    if (!localReady) {
+      localReady = import("./demo/localServer").then(({ LocalServer }) => new LocalServer(handle));
+      void localReady.then(() => useBuddy.getState().set({ connected: true }));
+    }
+    return;
+  }
   if (ws && ws.readyState <= WebSocket.OPEN) return;
   const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`;
   ws = new WebSocket(url);
@@ -18,6 +31,7 @@ export function connect() {
 }
 
 export function send(msg: ClientMessage) {
+  if (DEMO) { void localReady?.then((l) => l.receive(msg)); return; }
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
 }
 
