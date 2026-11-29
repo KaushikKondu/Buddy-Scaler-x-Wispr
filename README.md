@@ -8,7 +8,7 @@ Talk to your trading terminal in English or Hinglish: *"Nifty ka 24000 CE ke 2 l
 
 ```bash
 git clone https://github.com/kondu13/buddy && cd buddy
-docker compose up --build
+docker compose up --build        # or: bash start-buddy.sh
 # open http://localhost:3000
 ```
 
