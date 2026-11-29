@@ -5,7 +5,8 @@ cd "$(dirname "$0")"
 
 # Restore git history (commits by kondu13) if this folder was copied without .git.
 if [ ! -d .git ] && [ -f .buddy-history.bundle ] && command -v git >/dev/null 2>&1; then
-  git init -q && git fetch -q .buddy-history.bundle main:main && git symbolic-ref HEAD refs/heads/main && git reset -q && echo "Restored git history."
+  git init -q && git fetch -q .buddy-history.bundle main:main && git symbolic-ref HEAD refs/heads/main && git reset -q \
+    && git checkout -- . && echo "Restored git history (and any files missing from the copy, e.g. .github/)."
 fi
 
 if ! docker info >/dev/null 2>&1; then
