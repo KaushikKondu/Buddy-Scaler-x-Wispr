@@ -1,0 +1,28 @@
+# One command: docker compose up --build   then open http://localhost:3000
+# No keys and no .env are needed. Copy .env.example to .env only to unlock optional features.
+services:
+  buddy:
+    build: .
+    ports:
+      - "3000:3000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      WHISPER_URL: http://whisper:8080
+      BUDDY_DATA_DIR: /data
+    volumes:
+      - buddy-data:/data
+    depends_on:
+      - whisper
+    restart: unless-stopped
+
+  whisper:
+    build:
+      context: ./docker/whisper
+      args:
+        WHISPER_MODEL: small-q5_1
+    restart: unless-stopped
+
+volumes:
+  buddy-data:

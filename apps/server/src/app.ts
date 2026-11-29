@@ -1,0 +1,271 @@
+import Fastify, { type FastifyInstance } from "fastify";
+import websocket from "@fastify/websocket";
+import fastifyStatic from "@fastify/static";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { WebSocket } from "ws";
+import type { ClientMessage, HealthStatus, RiskSettings, ServerMessage } from "@buddy/shared";
+import { InstrumentResolver } from "@buddy/nlu";
+import { PaperBroker, type Broker } from "@buddy/broker";
+import { loadConfig, type Config } from "./config.js";
+import { SecretStore } from "./secrets.js";
+import { DemoMarket } from "./market/demo.js";
+import type { MarketData } from "./market/types.js";
+import { createKite, KiteBroker, KiteMarket, nextKiteExpiry } from "./kite/client.js";
+import { IpGuard } from "./kite/ipguard.js";
+import { WhisperClient } from "./speech/whisper.js";
+import { ClaudeFallback } from "./nlu/claude.js";
+import { Conversation } from "./conversation.js";
+
+export const DEMO_RISK: RiskSettings = {
+  maxOrderValue: 500000, maxQuantity: 5000, maxLots: 10, maxLossPerTrade: 10000, dailyLossLimit: 25000,
+  maxOpenPositions: 10, maxMarginUtilisation: 0.8, confirmationThreshold: 100000, restrictedSymbols: [], allowShorting: false,
+};
+
+export interface AppOptions { config?: Config; tickMs?: number; whisperHealth?: boolean; clock?: () => Date }
+
+export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyInstance; conversation: Conversation; market: () => MarketData; broker: () => Broker }> {
+  const cfg = opts.config ?? loadConfig();
+  mkdirSync(cfg.BUDDY_DATA_DIR, { recursive: true });
+  const secrets = new SecretStore(cfg.BUDDY_DATA_DIR);
+  const settingsFile = join(cfg.BUDDY_DATA_DIR, "settings.json");
+  const auditFile = join(cfg.BUDDY_DATA_DIR, "audit.log");
+  const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? "info", redact: ["req.headers.authorization", "*.apiKey", "*.api_secret", "*.access_token"] } });
+
+  // ---- state ----
+  let settings: { risk: RiskSettings | null } = { risk: null };
+  if (existsSync(settingsFile)) { try { settings = JSON.parse(readFileSync(settingsFile, "utf8")); } catch { /* start fresh */ } }
+  const saveSettings = () => writeFileSync(settingsFile, JSON.stringify(settings, null, 2));
+  let killSwitch = false;
+  let mode: "PAPER" | "LIVE" = "PAPER";
+  const kiteKey = () => cfg.KITE_API_KEY ?? secrets.get("KITE_API_KEY");
+  const kiteSecret = () => cfg.KITE_API_SECRET ?? secrets.get("KITE_API_SECRET");
+  const anthropicKey = () => cfg.ANTHROPIC_API_KEY ?? secrets.get("ANTHROPIC_API_KEY");
+  let claude = new ClaudeFallback(anthropicKey(), cfg.CLAUDE_MODEL);
+  const ipGuard = new IpGuard(cfg.staticIps);
+
+  const demo = new DemoMarket(opts.clock, 42, opts.tickMs ?? 1000);
+  let market: MarketData = demo;
+  let resolver = new InstrumentResolver(market.instruments());
+  let kiteBroker: KiteBroker | undefined;
+  let kiteState: HealthStatus["kite"] = kiteKey() ? "login required" : "not configured";
+  const paper = new PaperBroker((s) => market.ltp(s), (s) => resolver.get(s));
+
+  const broker = (): Broker => (mode === "LIVE" && kiteBroker ? kiteBroker : paper);
+
+  async function connectKite(accessToken: string) {
+    const key = kiteKey();
+    if (!key) return;
+    const kc = createKite(key, accessToken);
+    const km = new KiteMarket(kc, key, accessToken);
+    await km.load();
+    market.stop?.();
+    market = km;
+    resolver = new InstrumentResolver(km.instruments());
+    kiteBroker = new KiteBroker(kc, (s) => resolver.get(s));
+    km.onTick((s, p) => paper.onTick(s, p));
+    km.orderUpdate = () => void refresh();
+    kiteState = "connected";
+  }
+
+  // Reuse today's Kite session if one is stored and not expired.
+  const storedToken = secrets.get("KITE_ACCESS_TOKEN");
+  const storedExpiry = Number(secrets.get("KITE_TOKEN_EXPIRES") ?? 0);
+  if (kiteKey() && storedToken && storedExpiry > Date.now()) {
+    try { await connectKite(storedToken); } catch (e) { app.log.warn({ err: (e as Error).message }, "Kite session invalid, using demo data"); kiteState = "login required"; }
+  }
+
+  // ---- websocket fan-out ----
+  const clients = new Set<WebSocket>();
+  const send = (m: ServerMessage) => { const s = JSON.stringify(m); for (const c of clients) if (c.readyState === 1) c.send(s); };
+  const audit = (event: string, data: unknown) => { try { appendFileSync(auditFile, JSON.stringify({ t: new Date().toISOString(), event, data }) + "\n"); } catch { /* best effort */ } };
+
+  const whisper = new WhisperClient(cfg.WHISPER_URL, () => resolver.vocabulary());
+  let whisperOk = opts.whisperHealth ?? false;
+  async function health(): Promise<HealthStatus> {
+    return {
+      server: "ok", whisper: whisperOk ? "ok" : "unavailable", kite: kiteState, claude: claude.ready ? "ready" : "key not set",
+      market: market.source, mode, liveAllowed: cfg.ALLOW_LIVE, ipGuard: (await ipGuard.check()).status,
+    };
+  }
+
+  async function refresh() {
+    const b = broker();
+    const [positions, orders, margins] = await Promise.all([b.positions(), b.orders(), b.margins()]);
+    const realised = positions.reduce((a, p) => a + p.realised, 0);
+    const unrealised = positions.reduce((a, p) => a + p.unrealised, 0);
+    market.watch([...positions.map((p) => p.tradingsymbol), ...orders.filter((o) => ["OPEN", "TRIGGER_PENDING", "PARTIAL"].includes(o.status)).map((o) => o.tradingsymbol)]);
+    send({ type: "positions", positions });
+    send({ type: "orders", orders: orders.slice(0, 100) });
+    send({ type: "pnl", realised, unrealised, total: realised + unrealised, margins });
+    send({ type: "risk", settings: settings.risk ?? DEMO_RISK, dailyLossUsed: Math.max(0, -(realised + unrealised)) });
+  }
+  paper.onChange(() => void refresh());
+  demo.onTick((s, p) => { if (market === demo) paper.onTick(s, p); });
+
+  const conversation = new Conversation({
+    resolver: () => resolver, market: () => market, broker, mode: () => mode, risk: () => settings.risk,
+    killSwitch: { get: () => killSwitch, set: (on) => { killSwitch = on; } },
+    claude: { get ready() { return claude.ready; }, parse: (t, c) => claude.parse(t, c) },
+    send, refresh, audit,
+    liveGate: async () => {
+      if (mode !== "LIVE") return null;
+      if (!cfg.ALLOW_LIVE) return "ALLOW_LIVE is not enabled.";
+      if (kiteState !== "connected" || !kiteBroker) return "Kite is not connected. Please log in to Zerodha.";
+      const ip = await ipGuard.check(true);
+      if (ip.status !== "match") return ip.status === "not configured" ? "No static IP is registered in settings." : `Your public IP${ip.ip ? ` ${ip.ip}` : ""} doesn't match your registered static IP.`;
+      return null;
+    },
+  });
+
+  // Periodic price + portfolio updates.
+  const tickTimer = setInterval(() => {
+    const watched = new Set<string>();
+    void broker().positions().then((ps) => ps.forEach((p) => watched.add(p.tradingsymbol))).then(() => {
+      const ticks: Record<string, number> = {};
+      for (const s of watched) { const p = market.ltp(s); if (p !== undefined) ticks[s] = p; }
+      if (Object.keys(ticks).length) send({ type: "ticks", ticks });
+      return refresh();
+    }).catch(() => undefined);
+  }, opts.tickMs && opts.tickMs > 0 ? Math.max(opts.tickMs, 1000) : 2000);
+  const healthTimer = setInterval(async () => { whisperOk = await whisper.healthy(); send({ type: "health", health: await health() }); }, 10000);
+  if (opts.whisperHealth === undefined) void whisper.healthy().then((ok) => { whisperOk = ok; });
+  app.addHook("onClose", async () => { clearInterval(tickTimer); clearInterval(healthTimer); market.stop(); demo.stop(); });
+
+  // ---- routes ----
+  await app.register(websocket);
+
+  app.get("/api/health", async () => health());
+
+  app.get("/api/state", async () => {
+    const b = broker();
+    const [positions, orders, margins] = await Promise.all([b.positions(), b.orders(), b.margins()]);
+    return { health: await health(), positions, orders, margins, risk: settings.risk, demoRisk: DEMO_RISK, killSwitch };
+  });
+
+  app.post<{ Body: { text?: string } }>("/api/command", async (req) => {
+    const text = String(req.body?.text ?? "").slice(0, 500);
+    const replies: string[] = [];
+    const capture = (m: ServerMessage) => { if (m.type === "reply") replies.push(m.text); };
+    clients.size; // replies also go to connected browsers
+    const orig = send;
+    const tee = (m: ServerMessage) => { capture(m); orig(m); };
+    (conversation as unknown as { d: { send: typeof send } }).d.send = tee;
+    try { send({ type: "transcript", text, source: "text" }); await conversation.handle(text); } finally { (conversation as unknown as { d: { send: typeof send } }).d.send = orig; }
+    return { replies };
+  });
+
+  app.post<{ Body: RiskSettings }>("/api/risk", async (req, reply) => {
+    const r = req.body;
+    const nums = [r?.maxOrderValue, r?.maxQuantity, r?.maxLots, r?.maxLossPerTrade, r?.dailyLossLimit, r?.maxOpenPositions, r?.maxMarginUtilisation, r?.confirmationThreshold];
+    if (!r || nums.some((n) => typeof n !== "number" || !Number.isFinite(n) || n < 0) || r.maxMarginUtilisation > 1) return reply.code(400).send({ error: "Every limit must be a non-negative number; margin utilisation between 0 and 1." });
+    settings.risk = { ...r, restrictedSymbols: (r.restrictedSymbols ?? []).map((s) => s.toUpperCase()), allowShorting: !!r.allowShorting };
+    saveSettings();
+    await refresh();
+    return { ok: true };
+  });
+
+  app.post<{ Body: { on?: boolean } }>("/api/killswitch", async (req) => { killSwitch = !!req.body?.on; send({ type: "health", health: await health() }); return { killSwitch }; });
+
+  app.post<{ Body: { mode?: string; confirm?: string } }>("/api/mode", async (req, reply) => {
+    if (req.body?.mode === "PAPER") { mode = "PAPER"; await refresh(); send({ type: "health", health: await health() }); return { mode }; }
+    if (req.body?.mode !== "LIVE") return reply.code(400).send({ error: "mode must be PAPER or LIVE" });
+    if (req.body.confirm !== "GO LIVE") return reply.code(400).send({ error: "Type GO LIVE to confirm." });
+    if (!cfg.ALLOW_LIVE) return reply.code(403).send({ error: "Live trading is disabled. Set ALLOW_LIVE=true in .env to allow it." });
+    if (kiteState !== "connected") return reply.code(403).send({ error: "Log in to Zerodha first." });
+    if (!settings.risk) return reply.code(403).send({ error: "Set your risk limits first." });
+    const ip = await ipGuard.check(true);
+    if (ip.status !== "match") return reply.code(403).send({ error: `Static IP check failed (${ip.status}).` });
+    mode = "LIVE";
+    await refresh();
+    send({ type: "health", health: await health() });
+    return { mode };
+  });
+
+  app.post<{ Body: { kiteApiKey?: string; kiteApiSecret?: string; anthropicApiKey?: string } }>("/api/keys", async (req) => {
+    const b = req.body ?? {};
+    if (b.kiteApiKey !== undefined) secrets.set("KITE_API_KEY", b.kiteApiKey.trim());
+    if (b.kiteApiSecret !== undefined) secrets.set("KITE_API_SECRET", b.kiteApiSecret.trim());
+    if (b.anthropicApiKey !== undefined) { secrets.set("ANTHROPIC_API_KEY", b.anthropicApiKey.trim()); claude = new ClaudeFallback(anthropicKey(), cfg.CLAUDE_MODEL); }
+    if (kiteKey() && kiteState === "not configured") kiteState = "login required";
+    const h = await health();
+    send({ type: "health", health: h });
+    return h; // never echoes the keys back
+  });
+
+  app.get("/api/kite/login", async (_req, reply) => {
+    const key = kiteKey();
+    if (!key) return reply.code(400).send({ error: "Kite API key not set." });
+    return reply.redirect(`https://kite.zerodha.com/connect/login?v=3&api_key=${encodeURIComponent(key)}`);
+  });
+
+  app.get<{ Querystring: { request_token?: string; status?: string } }>("/api/kite/callback", async (req, reply) => {
+    const key = kiteKey(); const secret = kiteSecret(); const token = req.query.request_token;
+    if (!key || !secret || !token) return reply.code(400).type("text/html").send("<p>Missing Kite key, secret or request token.</p><a href='/'>Back to Buddy</a>");
+    try {
+      const session = await createKite(key).generateSession(token, secret);
+      secrets.set("KITE_ACCESS_TOKEN", session.access_token);
+      secrets.set("KITE_TOKEN_EXPIRES", String(nextKiteExpiry()));
+      await connectKite(session.access_token);
+      send({ type: "health", health: await health() });
+      return reply.redirect("/?kite=connected");
+    } catch (e) {
+      app.log.warn({ err: (e as Error).message }, "Kite login failed");
+      return reply.code(400).type("text/html").send("<p>Kite login failed. Check your API secret and try again.</p><a href='/'>Back to Buddy</a>");
+    }
+  });
+
+  app.get("/ws", { websocket: true }, (socket) => {
+    clients.add(socket);
+    void health().then((h) => socket.send(JSON.stringify({ type: "health", health: h } satisfies ServerMessage)));
+    void refresh();
+    socket.on("close", () => clients.delete(socket));
+    socket.on("message", async (raw: Buffer) => {
+      let msg: ClientMessage;
+      try { msg = JSON.parse(raw.toString()) as ClientMessage; } catch { return; }
+      try {
+        switch (msg.type) {
+          case "text":
+            send({ type: "transcript", text: msg.text.slice(0, 500), source: "text" });
+            await conversation.handle(msg.text.slice(0, 500));
+            break;
+          case "audio": {
+            send({ type: "state", state: "processing" });
+            const wav = Buffer.from(msg.wavBase64, "base64");
+            if (wav.length > 2_000_000) break;
+            const tr = await whisper.transcribe(wav);
+            if (!tr.ok) {
+              if (tr.reason === "unavailable") send({ type: "reply", text: "Speech recognition is unavailable. Please use text input.", speak: false });
+              else if (tr.reason !== "no_speech" && tr.reason !== "empty" && tr.reason !== "hallucination") send({ type: "reply", text: "I couldn't hear that clearly. Could you repeat?", speak: true });
+              send({ type: "state", state: "listening" });
+              break;
+            }
+            send({ type: "transcript", text: tr.text, source: "voice" });
+            await conversation.handle(tr.text, { uncertainNumbers: tr.uncertainNumbers });
+            break;
+          }
+          case "confirm": await conversation.confirmButton(); break;
+          case "cancel": conversation.cancelButton(); break;
+          case "mic": if (!msg.on) { conversation.micOff(); send({ type: "state", state: "idle" }); } else send({ type: "state", state: "listening" }); break;
+        }
+      } catch (e) {
+        app.log.error(e);
+        send({ type: "reply", text: "Something went wrong. Nothing was placed.", speak: true });
+        send({ type: "state", state: "error" });
+      }
+    });
+  });
+
+  // ---- web UI ----
+  const here = dirname(fileURLToPath(import.meta.url));
+  const webDist = cfg.WEB_DIST ?? [resolve(here, "../../web/dist"), resolve(here, "../web/dist"), resolve(process.cwd(), "apps/web/dist")].find((p) => existsSync(join(p, "index.html")));
+  if (webDist) {
+    await app.register(fastifyStatic, { root: webDist, prefix: "/" });
+    app.setNotFoundHandler((req, reply) => (req.url.startsWith("/api") ? reply.code(404).send({ error: "not found" }) : reply.sendFile("index.html")));
+  } else {
+    app.get("/", async (_r, reply) => reply.type("text/html").send("<h1>Buddy</h1><p>Web UI not built. Run <code>pnpm build</code>.</p>"));
+  }
+
+  return { app, conversation, market: () => market, broker };
+}
