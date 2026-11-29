@@ -53,14 +53,21 @@ export class Conversation {
     this.state(state);
     this.d.audit("reply", { text });
   }
+  private repeats = { slot: "", count: 0 };
   private askUser(a: Ask) {
+    this.repeats = this.repeats.slot === a.slot ? { slot: a.slot, count: this.repeats.count + 1 } : { slot: a.slot, count: 1 };
+    if (this.repeats.count > 3) {
+      this.reset(); this.repeats = { slot: "", count: 0 };
+      this.reply("Let's start over. Say the whole order, for example: buy 1 lot Nifty 24500 put, intraday, market.", "error");
+      return;
+    }
     this.ask = a;
     this.reply(a.question, "clarification");
   }
-  private reset() { this.draft = null; this.ask = null; this.verify = null; this.verified.clear(); this.uncertain.clear(); }
+  private reset() { this.draft = null; this.ask = null; this.verify = null; this.verified.clear(); this.uncertain.clear(); this.repeats = { slot: "", count: 0 }; }
 
-  /** Clears context when the mic is switched off. */
-  micOff() { this.reset(); this.pending = null; this.d.send({ type: "orderCard", card: null }); this.ctx = { at: 0 }; }
+  /** Turning the mic off only stops listening. The half-built order and context stay, so the trader can continue by typing. */
+  micOff() { /* nothing to clear: capture already stopped in the browser */ }
 
   get isBusy() { return this.busy; }
 
@@ -114,7 +121,8 @@ export class Conversation {
 
     // 3. Answering a clarification question, or a new command?
     if (this.draft && this.ask) {
-      const isNew = (p.action && p.action !== "MODIFY" && (p.instrumentText || p.action === "QUERY")) || false;
+      const answersAction = this.ask.slot === "action" && (p.action === "BUY" || p.action === "SELL");
+      const isNew = !answersAction && ((p.action && p.action !== "MODIFY" && (p.instrumentText || p.action === "QUERY")) || false);
       if (isNew) { this.reset(); this.draft = p; }
       else { p = this.answerSlot(this.ask, p, text); this.ask = null; this.draft = mergeIntent(this.draft, p); }
     } else {
@@ -126,7 +134,10 @@ export class Conversation {
     if (!this.draft.action) {
       const viaClaude = this.d.claude.ready ? await this.d.claude.parse(text, await this.contextSummary()) : null;
       if (viaClaude?.action) { this.draft = viaClaude; this.d.audit("claude_fallback", viaClaude); }
-      else {
+      else if (this.looksLikeOrder(this.draft)) {
+        this.askUser({ slot: "action", question: "Buy or sell?" });
+        return;
+      } else {
         const missing = this.draft.instrumentText ? "whether to buy or sell" : "the instrument and whether to buy or sell";
         this.reset();
         this.reply(`Sorry, I didn't understand. I heard "${text}". Missing: ${missing}.`, "error");
@@ -136,12 +147,20 @@ export class Conversation {
     await this.process();
   }
 
+  /** A fragment counts as part of an order only if it names a real instrument or has option/strike/unit details. Random chatter does not. */
+  private looksLikeOrder(d: ParsedIntent): boolean {
+    if (d.optionType || d.strike !== undefined || d.unit === "LOTS" || d.kind) return true;
+    if (!d.instrumentText) return false;
+    const m = this.d.resolver().matchUnderlying(d.instrumentText);
+    return "symbol" in m;
+  }
+
   // ---------- slot answers ----------
   private answerSlot(ask: Ask, p: ParsedIntent, text: string): ParsedIntent {
     const out: ParsedIntent = { ...p };
-    delete out.action;
+    if (ask.slot !== "action") delete out.action;
     const t = normalize(text).tokens;
-    if (ask.slot !== "instrument" && ask.slot !== "position") delete out.instrumentText;
+    if (ask.slot !== "instrument" && ask.slot !== "position" && ask.slot !== "action") delete out.instrumentText;
     switch (ask.slot) {
       case "instrument": {
         const opt = ask.options?.find((o) => t.some((w) => w.length >= 3 && (o.label.toLowerCase().includes(w) || o.value.toLowerCase().includes(w))));
@@ -150,6 +169,12 @@ export class Conversation {
         delete out.quantity; delete out.unit;
         break;
       }
+      case "action":
+        if (!out.action) {
+          if (t.some((w) => ["buy", "kharido", "lelo", "long"].includes(w))) out.action = "BUY";
+          else if (t.some((w) => ["sell", "becho", "short"].includes(w))) out.action = "SELL";
+        }
+        break;
       case "kind":
         if (t.includes("etf")) out.kind = "ETF";
         else if (t.some((w) => w.startsWith("fut"))) out.kind = "FUT";
@@ -372,6 +397,13 @@ export class Conversation {
 
   private async orderFlow(d: ParsedIntent) {
     const resolver = this.d.resolver();
+    if (d.instrumentText && d.strike === undefined && d.unit === undefined && d.quantity !== undefined && d.quantity >= 1000 && d.quantity % 50 === 0 && d.kind !== "EQ" && d.kind !== "ETF") {
+      const m = resolver.matchUnderlying(d.instrumentText);
+      if ("symbol" in m && ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"].includes(m.symbol)) {
+        d.strike = d.quantity; d.quantity = undefined;
+        if (!d.kind) d.kind = "OPT";
+      }
+    }
     const res: Resolution = resolver.resolve(d);
     if (res.kind === "ask") return this.askUser({ slot: res.slot, question: res.question, options: res.options });
     if (res.kind === "error") { this.reset(); return this.reply(res.message, "error"); }

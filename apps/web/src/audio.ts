@@ -76,7 +76,7 @@ export async function micOn(): Promise<void> {
       onnxWASMBasePath: "/vad/",
       positiveSpeechThreshold: 0.6,
       negativeSpeechThreshold: 0.45,
-      redemptionFrames: 22, // ~700 ms of silence ends the utterance
+      redemptionFrames: 63, // 2 s of silence (63 x 32 ms frames) ends the utterance, so mid-sentence pauses don't cut it
       minSpeechFrames: 9, // ignore blips shorter than ~300 ms
       preSpeechPadFrames: 10,
       onSpeechStart: () => { if (!isSpeaking()) useBuddy.getState().set({ uiState: "listening" }); },

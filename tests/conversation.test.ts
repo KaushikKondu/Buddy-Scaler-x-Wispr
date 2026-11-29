@@ -138,6 +138,37 @@ describe("voice-to-order flow (paper, demo market)", () => {
   });
 });
 
+describe("real voice sessions (fragments and mishearings)", () => {
+  it("'buy 24500' then 'nifty, putta' becomes a Nifty 24500 put", async () => {
+    expect(await say("buy 24500")).toMatch(/Which instrument/);
+    expect(await say("nifty, putta")).toMatch(/Which expiry/);
+    expect(await say("first")).toMatch(/Intraday or carry forward/);
+  });
+  it("a fragment with an instrument but no buy/sell asks 'Buy or sell?'", async () => {
+    expect(await say("nifty 50 option")).toMatch(/Buy or sell/);
+    expect(await say("buy")).toMatch(/Call or put/);
+    expect(await say("put")).toMatch(/Which expiry/);
+  });
+  it("'put 24,500.' on its own asks buy or sell, then continues", async () => {
+    expect(await say("put 24,500.")).toMatch(/Buy or sell/);
+    expect(await say("buy nifty")).toMatch(/Which expiry/);
+  });
+  it("turning the mic off keeps the half-built order", async () => {
+    expect(await say("buy nifty 24500 option")).toMatch(/Call or put/);
+    ctx.conversation.micOff();
+    expect(await say("put")).toMatch(/Which expiry/);
+  });
+  it("stops after asking the same thing three times", async () => {
+    expect(await say("buy nifty 2 lots")).toMatch(/ETF, futures or option/);
+    await say("one lot");
+    await say("hmm");
+    expect(await say("okay")).toMatch(/start over/);
+  });
+  it("random chatter still never becomes an order", async () => {
+    expect(await say("arre yaar chai le aao")).toMatch(/didn't understand/);
+  });
+});
+
 describe("speech confidence gate", () => {
   it("rejects hallucinations, silence and low confidence", () => {
     expect(interpretWhisper({ text: "Thank you for watching!" }).ok).toBe(false);

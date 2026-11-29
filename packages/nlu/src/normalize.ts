@@ -30,6 +30,8 @@ const MISHEARINGS: Array<[RegExp, string]> = [
   [/\btheek hai\b/g, "haan"],
   [/\bthik hai\b/g, "haan"],
   [/\bbreak ?even\b/g, "cost"],
+  [/\b(putta|puta|putt|poot|pute)\b/g, "put"],
+  [/\b(caal|cal|kol|kaal)\b/g, "call"],
 ];
 
 const UNITS: Record<string, number> = {
