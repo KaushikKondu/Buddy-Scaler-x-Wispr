@@ -27,7 +27,6 @@ const FIELDS: Array<[keyof RiskSettings, string, string]> = [
   ["dailyLossLimit", "Daily loss limit", "₹"],
   ["maxOpenPositions", "Maximum open positions", "count"],
   ["maxMarginUtilisation", "Maximum margin utilisation", "0–1"],
-  ["confirmationThreshold", "Confirm orders above", "₹"],
 ];
 export const RISK_FIELD_COUNT = FIELDS.length;
 
@@ -59,7 +58,8 @@ export function RiskForm() {
 
   return (
     <Box sx={{ p: 2, display: "flex", flexDirection: "column", gap: 2 }}>
-      <Typography variant="body2" color="text.secondary">Every order is checked against these limits by plain code, never by AI. An order that breaks a limit is blocked, and no confirmation overrides it.</Typography>
+      <Typography variant="body2" color="text.secondary">Every order is checked against these limits by plain code, never by AI. Inside your limits an order goes straight out, with no confirmation; one that breaks a limit is blocked. Squaring off is never blocked by these limits.</Typography>
+      <Typography variant="body2" color="text.secondary">Order defaults when you don't say: intraday, market order, nearest expiry, 1 lot. Change them by voice, e.g. "always carry forward", "always ask price", "reset defaults".</Typography>
       <Box sx={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 13rem), 1fr))", gap: 2, pt: 0.5 }}>
         {FIELDS.map(([k, label, unit]) => (
           <TextField
@@ -85,7 +85,7 @@ export function healthFacts(h: HealthStatus | null): Fact[] {
   return [
     ["Market data", h.market === "kite" ? "Kite live" : "Demo", h.market === "kite" ? "ok" : "neutral"],
     ["Zerodha Kite", h.kite, h.kite === "connected" ? "ok" : h.kite === "login required" ? "warn" : "neutral"],
-    ["Speech-to-text", DEMO ? "browser" : h.whisper, DEMO ? "neutral" : h.whisper === "ok" ? "ok" : "error"],
+    ["Speech-to-text", DEMO ? "browser" : h.openai === "ready" ? "cloud (fast)" : `local ${h.whisper}`, DEMO ? "neutral" : h.openai === "ready" || h.whisper === "ok" ? "ok" : "error"],
     ["Claude fallback", h.claude, h.claude === "ready" ? "ok" : "neutral"],
     ["Static IP check", h.ipGuard, h.ipGuard === "match" ? "ok" : h.ipGuard === "mismatch" ? "error" : "neutral"],
     ["Live trading", h.liveAllowed ? "allowed" : "disabled", h.liveAllowed ? "warn" : "neutral"],

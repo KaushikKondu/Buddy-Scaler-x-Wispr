@@ -33,7 +33,8 @@ export const STATE_LABEL: Record<UiState, string> = {
 export const STATE_TONE: Record<UiState, TagTone> = {
   idle: "neutral", listening: "accent", processing: "info", responding: "accent", clarification: "warn", executing: "warn", completed: "ok", error: "error",
 };
-const EXAMPLES = ["Nifty ka 24000 CE ke 2 lots le lo", "Reliance ke 10 quantity buy karo", "Make that 1 lot instead", "Set my stop loss at 150", "Aaj ka P&L kitna hua?"];
+const EXAMPLES = ["Nifty 24000 CE 2 lots le lo", "Buy Sensex 80000 put", "Sell my Nifty call", "Make that 1 lot instead", "Square off all", "Aaj ka P&L kitna hua?"];
+const secs = (ms: number) => (ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`);
 
 /** The conversation: transcript, trade ticket, state, working-memory chip and the mic/text composer. */
 export function AssistantPanel() {
@@ -65,7 +66,7 @@ export function AssistantPanel() {
         {chat.length === 0 ? (
           <Box sx={{ m: "auto", width: "min(100%, 40rem)", textAlign: "center", py: 3 }}>
             <Typography variant="h3" component="h1" gutterBottom>What would you like to trade?</Typography>
-            <Typography color="text.secondary" sx={{ mb: 2 }}>Speak or type in English or Hinglish. Buddy asks for anything missing and checks your limits before every order.</Typography>
+            <Typography color="text.secondary" sx={{ mb: 2 }}>Speak or type in English or Hinglish. Unless you say otherwise Buddy uses intraday, market, nearest expiry and 1 lot, and an order inside your risk limits goes out straight away.</Typography>
             <Box sx={{ display: "flex", flexWrap: "wrap", gap: 1, justifyContent: "center" }}>
               {EXAMPLES.map((e) => <Chip key={e} label={e} variant="outlined" onClick={() => submit(e)} sx={{ borderColor: role("outline"), fontSize: "0.875rem", fontWeight: 500 }} />)}
             </Box>
@@ -83,6 +84,11 @@ export function AssistantPanel() {
               {c.who === "buddy" ? "BUDDY" : `YOU · ${new Date(c.at).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: false })}${c.source === "voice" ? " · VOICE" : ""}`}
             </Box>
             <Typography sx={{ fontSize: "0.9375rem" }}>{c.text}</Typography>
+            {c.timing && (
+              <Box component="span" title="Speech-to-text, then from hearing you to Buddy's answer" sx={{ display: "block", mt: 0.5, fontFamily: fonts.mono, fontSize: "0.6875rem", color: role("onSurfaceVariant") }}>
+                {c.timing.sttMs !== undefined ? `heard in ${secs(c.timing.sttMs)}${c.timing.stt ? ` (${c.timing.stt})` : ""} · ` : ""}done in {secs(c.timing.totalMs - (c.timing.sttMs ?? 0))}
+              </Box>
+            )}
           </Box>
         ))}
         {card && (
@@ -90,7 +96,7 @@ export function AssistantPanel() {
             accent={card.side === "BUY" ? "success.main" : "error.main"}
             sx={{ alignSelf: "stretch", maxWidth: "min(100%, 40rem)" }}
             header={<><Tag tone={card.side === "BUY" ? "buy" : "sell"}>{card.side}</Tag><EntityText value={card.tradingsymbol} label={prettySymbol(card.tradingsymbol)} /></>}
-            aside={card.needsConfirm ? <Tag tone="warn">confirm</Tag> : <Tag tone="ok">within limits</Tag>}
+            aside={<Tag tone="ok">within limits</Tag>}
           >
             <Box component="dl" sx={{ m: 0, display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(7rem, 1fr))", gap: 1.5 }}>
               {([
@@ -103,12 +109,7 @@ export function AssistantPanel() {
               ))}
             </Box>
             {card.reason && <Typography variant="body2" color="text.secondary" sx={{ mt: 1.5 }}>{card.reason}</Typography>}
-            {card.needsConfirm && (
-              <Box sx={{ display: "flex", gap: 1, mt: 1.5, flexWrap: "wrap" }}>
-                <Button variant="contained" onClick={() => send({ type: "confirm" })}>Confirm order</Button>
-                <Button variant="text" onClick={() => send({ type: "cancel" })}>Cancel</Button>
-              </Box>
-            )}
+            <Typography variant="body2" sx={{ mt: 1.5, color: role("primary") }}>Placing now…</Typography>
           </ConsoleCard>
         )}
       </Box>

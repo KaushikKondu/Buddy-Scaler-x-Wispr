@@ -14,8 +14,8 @@ import Tabs from "@mui/material/Tabs";
 import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
 import CloseIcon from "@mui/icons-material/Close";
-import { englishVoices, speak } from "../audio";
-import { save, useBuddy } from "../store";
+import { englishVoices, micOff, micOn, speak } from "../audio";
+import { PAUSE, save, useBuddy, type PausePref } from "../store";
 import { api } from "../format";
 import { DEMO } from "../socket";
 import { HealthPanel, RiskForm } from "../dashboard/panels/RiskPanels";
@@ -31,7 +31,7 @@ function Lead({ children }: { children: React.ReactNode }) {
 }
 
 function VoiceTab() {
-  const { voiceURI, bargeInPref, headphones, set } = useBuddy();
+  const { voiceURI, bargeInPref, pausePref, headphones, micOn: micIsOn, set } = useBuddy();
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>(() => englishVoices());
   useEffect(() => {
     const synth = window.speechSynthesis;
@@ -56,17 +56,24 @@ function VoiceTab() {
         <MenuItem value="off">Never</MenuItem>
       </TextField>
       <Lead>On laptop speakers the mic can hear Buddy, so interrupting is off unless headphones are connected. You can always click "Stop speaking".</Lead>
+      <TextField select label="End of speech" value={pausePref} onChange={(e) => {
+        const v = e.target.value as PausePref; set({ pausePref: v }); save("buddy.pausePref", v);
+        if (micIsOn) { micOff(); void micOn(); } // the new pause applies when the mic restarts
+      }}>
+        {(Object.keys(PAUSE) as PausePref[]).map((k) => <MenuItem key={k} value={k}>{PAUSE[k].label}</MenuItem>)}
+      </TextField>
+      <Lead>How long a silence means you've finished. Shorter is faster; longer lets you pause mid-sentence without being cut off.</Lead>
     </Box>
   );
 }
 
 function BrokerTab() {
   const health = useBuddy((s) => s.health);
-  const [keys, setKeys] = useState({ kiteApiKey: "", kiteApiSecret: "", anthropicApiKey: "" });
+  const [keys, setKeys] = useState({ kiteApiKey: "", kiteApiSecret: "", anthropicApiKey: "", openaiApiKey: "" });
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const saveKeys = async () => {
     const body = Object.fromEntries(Object.entries(keys).filter(([, v]) => v.trim() !== ""));
-    try { await api("/api/keys", body); setKeys({ kiteApiKey: "", kiteApiSecret: "", anthropicApiKey: "" }); setMsg({ ok: true, text: "Saved. Keys are stored encrypted on the server and never shown again." }); }
+    try { await api("/api/keys", body); setKeys({ kiteApiKey: "", kiteApiSecret: "", anthropicApiKey: "", openaiApiKey: "" }); setMsg({ ok: true, text: "Saved. Keys are stored encrypted on the server and never shown again." }); }
     catch (e) { setMsg({ ok: false, text: (e as Error).message }); }
   };
   const redirect = `${location.origin}/api/kite/callback`;
@@ -80,6 +87,7 @@ function BrokerTab() {
           <TextField label="Kite API key" value={keys.kiteApiKey} onChange={(e) => setKeys({ ...keys, kiteApiKey: e.target.value })} autoComplete="off" />
           <TextField label="Kite API secret" type="password" value={keys.kiteApiSecret} onChange={(e) => setKeys({ ...keys, kiteApiSecret: e.target.value })} autoComplete="off" />
           <TextField label="Anthropic API key" type="password" value={keys.anthropicApiKey} onChange={(e) => setKeys({ ...keys, anthropicApiKey: e.target.value })} autoComplete="off" />
+          <TextField label="OpenAI API key" type="password" value={keys.openaiApiKey} onChange={(e) => setKeys({ ...keys, openaiApiKey: e.target.value })} autoComplete="off" placeholder="fast cloud speech-to-text" />
           <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap" }}>
             <Button variant="contained" onClick={() => void saveKeys()}>Save keys</Button>
             <Button variant="outlined" href="/api/kite/login" disabled={health?.kite === "not configured"}>Log in to Zerodha</Button>

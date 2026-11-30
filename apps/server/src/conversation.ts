@@ -1,4 +1,4 @@
-import { displayName, prettySymbol, type Instrument, type Order, type OrderCard, type OrderRequest, type ParsedIntent, type Position, type RiskSettings, type ServerMessage, type TraceStage, type TraceStatus, type TradingPrefs, type UiState } from "@buddy/shared";
+import { displayName, prettySymbol, type Instrument, type Margins, type Order, type OrderCard, type OrderRequest, type ParsedIntent, type Position, type RiskSettings, type ServerMessage, type Timing, type TraceStage, type TraceStatus, type TradingPrefs, type UiState } from "@buddy/shared";
 import { mergeIntent, normalize, parseCommand, type InstrumentResolver, type Resolution } from "@buddy/nlu";
 import { evaluateRisk, roundToTick } from "@buddy/risk";
 import { BrokerError, type Broker } from "@buddy/broker";
@@ -15,9 +15,15 @@ export interface ConversationDeps {
   killSwitch: { get: () => boolean; set: (on: boolean) => void };
   claude: { ready: boolean; parse: (text: string, ctx: string) => Promise<ParsedIntent | null> };
   send: (m: ServerMessage) => void;
+  /** Called after Buddy places, changes or cancels an order: marks the snapshot stale and reloads it. */
   refresh: () => Promise<void>;
+  /**
+   * In-memory portfolio (positions, orders, margins) kept fresh by websocket order updates and a background
+   * refresh. Pre-trade checks read it instead of calling the broker, so placing an order needs one API call.
+   */
+  snapshot: (maxAgeMs?: number) => Promise<{ positions: Position[]; orders: Order[]; margins: Margins }>;
   audit: (event: string, data: unknown) => void;
-  /** Long-term memory: defaults the trader set by voice. */
+  /** Long-term memory: order defaults the trader changed by voice (intraday, market, nearest expiry, 1 lot otherwise). */
   prefs: { get: () => TradingPrefs; set: (p: TradingPrefs) => void };
   /** Save new risk limits (changed by voice, after confirmation when a limit is loosened). */
   setRisk: (r: RiskSettings) => Promise<void>;
@@ -25,10 +31,10 @@ export interface ConversationDeps {
 }
 
 type Ask = { slot: string; question: string; options?: Array<{ label: string; value: string }> };
-type Pending =
-  | { kind: "place"; req: OrderRequest; ltp: number; card: OrderCard; expires: number; requireQty?: number; say: string; draft: ParsedIntent }
-  | { kind: "modify"; orderId: string; changes: { quantity?: number; price?: number; triggerPrice?: number }; expires: number; say: string }
-  | { kind: "risk"; settings: RiskSettings; expires: number; say: string };
+// Orders inside your risk limits never wait for a "confirm". The only thing that does is loosening a risk limit.
+type Pending = { kind: "risk"; settings: RiskSettings; expires: number; say: string };
+const OPEN_STATES = ["OPEN", "PARTIAL", "TRIGGER_PENDING"];
+const FNO_INDICES = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"];
 
 const CONFIRM_WINDOW_MS = 15_000;
 const WORKING_MEMORY_MS = 5 * 60_000; // a half-built or blocked order is remembered for 5 minutes
@@ -49,7 +55,7 @@ export class Conversation {
   private draft: ParsedIntent | null = null;
   private ask: Ask | null = null;
   private pending: Pending | null = null;
-  private verify: { field: "quantity" | "strike" | "price"; stage: "repeat" | "confirm"; value?: number } | null = null;
+  private verify: { field: "quantity" | "strike" | "price" } | null = null;
   private verified = new Set<string>();
   private uncertain = new Set<number>();
   private busy = false;
@@ -60,6 +66,12 @@ export class Conversation {
   private turns: Array<{ who: "trader" | "buddy"; text: string; at: number }> = [];
   private lastReply = { text: "", at: 0 };
   private touched = 0;
+  // Timing of the command being handled (shown in the UI as "heard in … · done in …").
+  private t0 = 0;
+  private sttMs: number | undefined;
+  private stt: "cloud" | "local" | undefined;
+  // Orders sent to the broker but not filled yet: Buddy announces the fill (or rejection) when it arrives.
+  private tracking = new Map<string, { until: number; summary: string }>();
 
   constructor(private d: ConversationDeps) { this.now = d.now ?? Date.now; }
 
@@ -68,7 +80,8 @@ export class Conversation {
   /** Display-only breadcrumb for the pipeline diagram. Never affects decisions. */
   private trace(stage: TraceStage, status: TraceStatus, detail?: string) { this.d.send({ type: "trace", stage, status, detail }); }
   private reply(text: string, state: UiState = "responding") {
-    this.d.send({ type: "reply", text, speak: true });
+    const timing: Timing | undefined = this.t0 ? { sttMs: this.sttMs, stt: this.stt, totalMs: Math.max(0, this.now() - this.t0) } : undefined;
+    this.d.send({ type: "reply", text, speak: true, timing });
     this.state(state);
     this.d.audit("reply", { text });
     this.remember("buddy", text);
@@ -119,7 +132,14 @@ export class Conversation {
   get isBusy() { return this.busy; }
 
   // ---------- entry point ----------
-  async handle(text: string, opts: { uncertainNumbers?: number[]; bargeIn?: boolean; voice?: boolean } = {}): Promise<void> {
+  async handle(text: string, opts: { uncertainNumbers?: number[]; bargeIn?: boolean; voice?: boolean; sttMs?: number; stt?: "cloud" | "local" } = {}): Promise<void> {
+    this.t0 = this.now() - (opts.sttMs ?? 0);
+    this.sttMs = opts.sttMs;
+    this.stt = opts.stt;
+    try { await this.handleInner(text, opts); } finally { this.t0 = 0; this.sttMs = undefined; this.stt = undefined; }
+  }
+
+  private async handleInner(text: string, opts: { uncertainNumbers?: number[]; bargeIn?: boolean; voice?: boolean }): Promise<void> {
     this.d.audit("utterance", { text, bargeIn: opts.bargeIn, voice: opts.voice });
     // Buddy's own voice coming back through the mic (laptop speakers) must never be treated as a command.
     if ((opts.voice || opts.bargeIn) && this.isEcho(text, !!opts.bargeIn)) { this.d.audit("echo_dropped", { text }); this.state("listening"); return; }
@@ -129,7 +149,7 @@ export class Conversation {
     const norm = normalize(text);
     if (/\b(stop trading|kill switch)\b/.test(norm.text)) {
       this.d.killSwitch.set(true); this.reset(); this.pending = null; this.d.send({ type: "orderCard", card: null });
-      this.reply("Kill switch is on. No new orders will be placed until you turn it off on screen.", "completed");
+      this.reply("Kill switch is on. No new orders until you turn it off on screen. You can still square off.", "completed");
       return;
     }
     if (/\b(go live|live mode|live trading)\b/.test(norm.text)) {
@@ -153,41 +173,25 @@ export class Conversation {
       delete p.instrumentText;
     }
 
-    // 1. Waiting for a confirmation?
+    // 1. Waiting for "confirm" on a looser risk limit? (Orders never wait for a confirmation.)
     if (this.pending) {
-      if (now > this.pending.expires) { this.pending = null; this.d.send({ type: "orderCard", card: null }); }
+      if (now > this.pending.expires) this.pending = null;
       else if (p.confirm === "YES") {
         if (opts.bargeIn) { this.reply("I was still speaking. Please say confirm again.", "clarification"); return; }
-        await this.confirmPending(p); return;
+        await this.confirmPending(); return;
       } else if (p.confirm === "NO" || (p.action === "CANCEL" && !p.instrumentText)) {
-        if (this.pending.kind === "place") this.last = { draft: this.pending.draft, at: now, outcome: "cancelled" };
-        this.pending = null; this.d.send({ type: "orderCard", card: null }); this.reset();
-        this.reply("Cancelled. Nothing was placed. You can change it, for example \"make it 1 lot\".", "completed"); return;
-      } else if (this.pending.kind === "place" && this.isCorrection(p)) {
-        // "make it 10 shares" while a confirmation is pending: change the pending order instead of starting over.
-        const base = this.pending.draft;
-        this.pending = null; this.d.send({ type: "orderCard", card: null });
-        this.reset(); this.draft = this.applyCorrection(base, p);
-        await this.process(); return;
-      } else { this.pending = null; this.d.send({ type: "orderCard", card: null }); }
+        this.pending = null; this.reset();
+        this.reply("Okay, your limits are unchanged.", "completed"); return;
+      } else this.pending = null;
     }
 
-    // 2. Re-asking an uncertain critical value?
+    // 2. A number the speech model wasn't sure about: the trader repeats it once and Buddy carries on.
     if (this.verify && this.draft) {
-      if (this.verify.stage === "repeat") {
-        const n = p.numbers[0];
-        if (n === undefined) { this.reply(`Please say just the ${this.verify.field}.`, "clarification"); return; }
-        this.verify = { ...this.verify, stage: "confirm", value: n };
-        this.reply(`I heard ${this.describeValue(this.verify.field, n)}. Is that correct?`, "clarification");
-        return;
-      }
-      if (p.confirm === "YES" && this.verify.value !== undefined && !opts.bargeIn) {
-        (this.draft as unknown as Record<string, number>)[this.verify.field] = this.verify.value;
-        this.verified.add(this.verify.field); this.verify = null;
-        await this.process(); return;
-      }
-      this.verify = { field: this.verify.field, stage: "repeat" };
-      this.reply(`Okay, please repeat the ${this.verify.field}.`, "clarification"); return;
+      const n = p.numbers[0];
+      if (n === undefined) { this.reply(`Please say just the ${this.verify.field}.`, "clarification"); return; }
+      (this.draft as unknown as Record<string, number>)[this.verify.field] = n;
+      this.verified.add(this.verify.field); this.verify = null;
+      await this.process(); return;
     }
 
     for (const n of opts.uncertainNumbers ?? []) this.uncertain.add(n);
@@ -225,23 +229,26 @@ export class Conversation {
     await this.process();
   }
 
-  /** Long-term memory set by voice: "always intraday", "default market", "clear defaults". */
+  /**
+   * Order defaults. Out of the box Buddy uses intraday, market, nearest expiry and 1 lot without asking.
+   * By voice: "always carry forward", "always ask price", "reset defaults".
+   */
   private handlePreference(t: string): boolean {
     if (/\b(clear|remove|reset|forget)\b.*\bdefaults?\b/.test(t) || /\bno defaults?\b/.test(t)) {
       this.d.prefs.set({});
-      this.reply("Done. I'll ask for product and order type every time.", "completed");
+      this.reply("Done. Back to the defaults: intraday, market order, nearest expiry, 1 lot.", "completed");
       return true;
     }
     if (!/\b(always|default|hamesha)\b/.test(t)) return false;
     const prefs: TradingPrefs = { ...this.d.prefs.get() };
     const said: string[] = [];
-    if (/\b(intraday|mis)\b/.test(t)) { prefs.product = "MIS"; said.push("intraday"); }
+    if (/\b(intraday|mis)\b/.test(t)) { delete prefs.product; said.push("intraday"); }
     else if (/\b(delivery|carry|nrml|cnc|overnight|positional)\b/.test(t)) { prefs.product = "CARRY"; said.push("delivery or carry forward"); }
-    if (/\bmarket\b/.test(t)) { prefs.orderType = "MARKET"; said.push("market orders"); }
-    else if (/\blimit\b/.test(t)) { delete prefs.orderType; said.push("asking for a limit price"); }
+    if (/\bmarket\b/.test(t)) { delete prefs.orderType; said.push("market orders"); }
+    else if (/\b(limit|price)\b/.test(t)) { prefs.orderType = "ASK"; said.push("asking for a limit price"); }
     if (!said.length) return false;
     this.d.prefs.set(prefs);
-    this.reply(`Got it. When you don't say, I'll use ${said.join(" and ")}. Say "clear defaults" to undo.`, "completed");
+    this.reply(`Got it. When you don't say, I'll use ${said.join(" and ")}. Say "reset defaults" to undo.`, "completed");
     return true;
   }
 
@@ -267,7 +274,6 @@ export class Conversation {
       [/loss per trade|per trade/, "maxLossPerTrade", "max loss per trade"],
       [/daily loss|day loss/, "dailyLossLimit", "daily loss limit"],
       [/open positions|positions/, "maxOpenPositions", "max open positions"],
-      [/confirm|threshold/, "confirmationThreshold", "confirmation threshold"],
       [/margin/, "maxMarginUtilisation", "max margin use"],
       [/\blots?\b/, "maxLots", "max lots per order"],
       [/quantity|qty/, "maxQuantity", "max quantity per order"],
@@ -283,7 +289,7 @@ export class Conversation {
     if (key === "maxMarginUtilisation" && value > 1) value = value / 100;
     const old = current[key] as number;
     const next: RiskSettings = { ...current, [key]: value };
-    const money = ["maxOrderValue", "maxLossPerTrade", "dailyLossLimit", "confirmationThreshold"].includes(key);
+    const money = ["maxOrderValue", "maxLossPerTrade", "dailyLossLimit"].includes(key);
     const fmt = (n: number) => (money ? inr(n) : key === "maxMarginUtilisation" ? `${Math.round(n * 100)}%` : String(n));
     const say = `Change ${label} from ${fmt(old)} to ${fmt(value)}.`;
     if (value <= old) {
@@ -405,24 +411,27 @@ export class Conversation {
       case "QUERY": return this.answerQuery(d);
       case "CANCEL": return this.cancelFlow();
       case "SET_SL": return this.stopLossFlow(d);
-      case "EXIT": return this.exitFlow(d);
+      case "EXIT": return d.allPositions ? this.exitAll() : this.exitFlow(d);
       case "MODIFY": return this.modifyFlow(d);
-      case "BUY": case "SELL": return this.orderFlow(d);
+      case "SELL": {
+        // "sell my nifty call", "sell it": selling something you hold is a square-off, done at once.
+        if (!d.symbol && (d.instrumentText || d.reference)) {
+          const t = await this.targetPosition(d);
+          const held = t.pos && t.pos.quantity > 0 ? t.pos : undefined;
+          if (held) return this.exitFlow({ ...d, action: "EXIT" }, held);
+          if (t.ask) return this.askUser(t.ask); // you hold more than one: which one?
+        }
+        return this.orderFlow(d);
+      }
+      case "BUY": return this.orderFlow(d);
       default: this.reset(); this.reply("Sorry, I didn't understand that.", "error");
     }
   }
 
   private async contextSummary(): Promise<string> {
-    const pos = (await this.d.broker().positions()).filter((p) => p.quantity !== 0).map((p) => p.tradingsymbol);
+    const pos = (await this.d.snapshot()).positions.filter((p) => p.quantity !== 0).map((p) => p.tradingsymbol);
     const recent = this.turns.slice(-6).map((t) => `${t.who}: ${t.text}`).join(" / ");
     return `last instrument: ${this.ctx.symbol ?? "none"}; last action: ${this.ctx.lastAction ?? "none"}; open positions: ${pos.join(", ") || "none"}; recent turns: ${recent}`;
-  }
-
-  private describeValue(field: string, n: number): string {
-    const d = this.draft;
-    if (field === "quantity") return `${n} ${d?.unit === "LOTS" ? "lots" : d?.unit === "RUPEES" ? "rupees" : "shares"}${d?.instrumentText ? ` of ${d.instrumentText}` : ""}`;
-    if (field === "strike") return `strike ${n}`;
-    return `price ${n}`;
   }
 
   private needsVerification(d: ParsedIntent): "quantity" | "strike" | "price" | null {
@@ -434,8 +443,7 @@ export class Conversation {
   }
 
   private async answerQuery(d: ParsedIntent) {
-    const b = this.d.broker();
-    const [positions, margins] = await Promise.all([b.positions(), b.margins()]);
+    const { positions, orders, margins } = await this.d.snapshot();
     const realised = positions.reduce((a, p) => a + p.realised, 0);
     const unrealised = positions.reduce((a, p) => a + p.unrealised, 0);
     this.reset();
@@ -446,7 +454,7 @@ export class Conversation {
         return this.reply(open.length ? `You have ${open.length} open position${open.length > 1 ? "s" : ""}: ${open.map((p) => `${p.tradingsymbol} ${p.quantity}`).join(", ")}.` : "You have no open positions.", "completed");
       }
       case "ORDERS": {
-        const open = (await b.orders()).filter((o) => ["OPEN", "PARTIAL", "TRIGGER_PENDING"].includes(o.status));
+        const open = orders.filter((o) => OPEN_STATES.includes(o.status));
         return this.reply(open.length ? `You have ${open.length} open order${open.length > 1 ? "s" : ""}.` : "You have no open orders.", "completed");
       }
       default: {
@@ -458,23 +466,25 @@ export class Conversation {
 
   private async cancelFlow() {
     const b = this.d.broker();
-    const open = (await b.orders()).filter((o) => ["OPEN", "PARTIAL", "TRIGGER_PENDING"].includes(o.status));
+    const open = (await this.d.snapshot()).orders.filter((o) => OPEN_STATES.includes(o.status));
     const target = open.find((o) => o.id === this.ctx.orderId) ?? (open.length === 1 ? open[0] : undefined);
     this.reset();
     if (!target) { this.reply(open.length ? "Which order should I cancel? You have more than one open." : "There is no open order to cancel.", open.length ? "clarification" : "completed"); return; }
     const o = await b.cancelOrder(target.id);
-    await this.d.refresh();
+    void this.d.refresh().catch(() => undefined);
     this.reply(o.status === "CANCELLED" ? `Cancelled your ${o.tradingsymbol} order.` : `The order is ${o.status.toLowerCase()} and could not be cancelled.`, "completed");
   }
 
   /** Finds the position a command refers to: by spoken instrument, by context, or the only open one. */
   private async targetPosition(d: ParsedIntent): Promise<{ pos?: Position; inferred: boolean; ask?: Ask }> {
-    const open = (await this.d.broker().positions()).filter((p) => p.quantity !== 0);
+    const open = (await this.d.snapshot()).positions.filter((p) => p.quantity !== 0);
     if (d.instrumentText && !d.reference) {
       const m = this.d.resolver().matchUnderlying(d.instrumentText);
       const symbol = "symbol" in m ? m.symbol : undefined;
       let hits = open.filter((p) => symbol && (p.tradingsymbol === symbol || p.tradingsymbol.startsWith(symbol)));
       if (d.optionType) hits = hits.filter((p) => p.tradingsymbol.endsWith(d.optionType!));
+      else if (d.kind === "FUT") hits = hits.filter((p) => p.tradingsymbol.endsWith("FUT"));
+      else if (d.kind === "OPT") hits = hits.filter((p) => /(CE|PE)$/.test(p.tradingsymbol));
       if (d.strike !== undefined) hits = hits.filter((p) => p.tradingsymbol.includes(String(d.strike)));
       if (hits.length === 1) return { pos: hits[0], inferred: false };
       if (hits.length > 1) return { inferred: false, ask: { slot: "position", question: `Which position: ${hits.map((h) => h.tradingsymbol).join(", or ")}?`, options: hits.map((h) => ({ label: h.tradingsymbol, value: h.tradingsymbol })) } };
@@ -487,128 +497,215 @@ export class Conversation {
     return { inferred: true };
   }
 
-  private async exitFlow(d: ParsedIntent) {
-    const t = await this.targetPosition(d);
-    if (t.ask) return this.askUser(t.ask);
-    if (!t.pos) { this.reset(); return this.reply("I don't see an open position to exit.", "completed"); }
-    const ins = this.d.resolver().get(t.pos.tradingsymbol);
-    if (!ins) { this.reset(); return this.reply(`I can't find ${t.pos.tradingsymbol} in today's instruments.`, "error"); }
-    const fraction = d.fraction ?? 1;
+  /** Square off: market order, no questions, no confirmation. "aadha" exits half (whole lots), a quantity exits that much. */
+  private async exitFlow(d: ParsedIntent, known?: Position) {
+    let pos = known;
+    if (!pos) {
+      const t = await this.targetPosition(d);
+      if (t.ask) return this.askUser(t.ask);
+      pos = t.pos;
+    }
+    if (!pos) { this.reset(); return this.reply("I don't see an open position to exit.", "completed"); }
+    const ins = this.d.resolver().get(pos.tradingsymbol);
+    if (!ins) { this.reset(); return this.reply(`I can't find ${pos.tradingsymbol} in today's instruments.`, "error"); }
     const lot = ins.lotSize;
-    const qty = Math.floor((Math.abs(t.pos.quantity) * fraction) / lot) * lot;
+    const held = Math.abs(pos.quantity);
+    let qty = Math.floor((held * (d.fraction ?? 1)) / lot) * lot;
+    if (d.quantity !== undefined && d.fraction === undefined) {
+      const unit = d.unit ?? this.guessUnit(d.quantity, ins);
+      if (unit === "LOTS") qty = d.quantity * lot;
+      else if (unit === "SHARES") qty = d.quantity;
+    }
     if (qty <= 0) { this.reset(); return this.reply("That is less than one lot, so there is nothing to exit.", "completed"); }
-    if (!d.orderType) return this.askUser({ slot: "orderType", question: "Market or limit?" });
     if (d.orderType === "LIMIT" && d.price === undefined) return this.askUser({ slot: "price", question: "At what price?" });
-    const side = t.pos.quantity > 0 ? "SELL" : "BUY";
-    await this.prepareOrder(ins, side, qty, t.pos.product, d, t.inferred || d.reference === true);
+    const side = pos.quantity > 0 ? "SELL" : "BUY";
+    await this.prepareOrder(ins, side, qty, pos.product, { ...d, orderType: d.orderType === "LIMIT" ? "LIMIT" : "MARKET" });
+  }
+
+  /** "square off all" / "sab nikal do": one market order per open position, sent together. */
+  private async exitAll() {
+    const { positions, margins } = await this.d.snapshot();
+    const open = positions.filter((p) => p.quantity !== 0);
+    this.reset();
+    if (!open.length) return this.reply("You have no open positions.", "completed");
+    if (this.d.mode() === "LIVE") {
+      const reason = await this.d.liveGate();
+      if (reason) return this.reply(`Live order blocked: ${reason}`, "error");
+    }
+    const b = this.d.broker();
+    const reqs: OrderRequest[] = [];
+    const skipped: string[] = [];
+    for (const p of open) {
+      const ins = this.d.resolver().get(p.tradingsymbol);
+      const ltp = ins ? await this.ltpOf(ins) : undefined;
+      if (!ins || ltp === undefined) { skipped.push(p.tradingsymbol); continue; }
+      const req: OrderRequest = {
+        instrument: ins, side: p.quantity > 0 ? "SELL" : "BUY", quantity: Math.abs(p.quantity), lots: ins.instrumentType === "EQ" ? null : Math.abs(p.quantity) / ins.lotSize,
+        product: p.product, orderType: "MARKET", price: null, triggerPrice: null, tag: newTag(),
+      };
+      const decision = this.check(req, ltp, positions, margins, 0);
+      if (decision.verdict === "BLOCK") { skipped.push(`${p.tradingsymbol} (${decision.reasons[0]})`); continue; }
+      reqs.push(req);
+    }
+    this.busy = true; this.state("executing");
+    try {
+      // Sent together, in batches of 8 to stay under Kite's 10 orders per second.
+      const results: Array<{ r: OrderRequest; o: Order } | { r: OrderRequest; e: Error }> = [];
+      for (let i = 0; i < reqs.length; i += 8) {
+        results.push(...(await Promise.all(reqs.slice(i, i + 8).map((r) => b.placeOrder(r).then((o) => ({ r, o })).catch((e: Error) => ({ r, e }))))));
+      }
+      let sent = 0;
+      for (const res of results) {
+        if ("o" in res) { sent++; this.d.audit("order", res.o); if (!this.isFinal(res.o)) this.tracking.set(res.o.id, { until: this.now() + 60_000, summary: this.summarise(res.r, res.o.averagePrice || 0) }); }
+        else skipped.push(`${res.r.instrument.tradingsymbol} (${res.e.message})`);
+      }
+      void this.d.refresh().catch(() => undefined);
+      const head = sent ? `Squaring off ${sent} position${sent > 1 ? "s" : ""} at market.` : "Nothing was squared off.";
+      this.reply(`${head}${skipped.length ? ` Not exited: ${skipped.join(", ")}.` : ""}`, sent ? "completed" : "error");
+    } finally { this.busy = false; }
   }
 
   private async stopLossFlow(d: ParsedIntent) {
     const t = await this.targetPosition(d);
     if (t.ask) return this.askUser(t.ask);
     if (!t.pos) { this.reset(); return this.reply("I don't see an open position to put a stop loss on.", "completed"); }
-    const ins = this.d.resolver().get(t.pos.tradingsymbol)!;
-    const raw = d.slToCost ? t.pos.averagePrice : d.slTrigger ?? d.price;
+    const pos = t.pos;
+    const ins = this.d.resolver().get(pos.tradingsymbol)!;
+    const raw = d.slToCost ? pos.averagePrice : d.slTrigger ?? d.price;
     if (raw === undefined) return this.askUser({ slot: "slTrigger", question: "At what price should the stop loss be?" });
-    const side = t.pos.quantity > 0 ? "SELL" : "BUY";
+    const side = pos.quantity > 0 ? "SELL" : "BUY";
     const trigger = roundToTick(raw, ins.tickSize, side === "SELL" ? "BUY" : "SELL");
-    const ltpNow = this.d.market().ltp(ins.tradingsymbol);
+    const ltpNow = await this.ltpOf(ins);
     if (ltpNow !== undefined && (side === "SELL" ? trigger >= ltpNow : trigger <= ltpNow)) {
       this.reset();
       return this.reply(`A stop loss at ${inr(trigger)} would trigger immediately; the price is ${inr(ltpNow)}. Please give a price ${side === "SELL" ? "below" : "above"} the market.`, "error");
     }
-    const b = this.d.broker();
-    const existing = (await b.orders()).find((o) => o.tradingsymbol === ins.tradingsymbol && o.status === "TRIGGER_PENDING");
+    const existing = (await this.d.snapshot()).orders.find((o) => o.tradingsymbol === ins.tradingsymbol && o.status === "TRIGGER_PENDING");
     this.ctx = { symbol: ins.tradingsymbol, lastAction: "SET_SL", orderId: existing?.id ?? this.ctx.orderId, at: this.now() };
     if (existing) {
-      const say = `Move the stop loss on ${ins.tradingsymbol} from ${inr(existing.triggerPrice ?? 0)} to ${inr(trigger)}${d.slToCost ? " (your cost)" : ""}.`;
-      return this.queueModify(existing.id, { triggerPrice: trigger }, say, t.inferred);
+      const settings = this.d.risk();
+      const loss = side === "SELL" ? (pos.averagePrice - trigger) * existing.quantity : (trigger - pos.averagePrice) * existing.quantity;
+      if (settings && loss > settings.maxLossPerTrade) {
+        this.reset();
+        return this.reply(`I can't move it there. That stop loss risks ${inr(loss)}, above your max loss per trade of ${inr(settings.maxLossPerTrade)}.`, "error");
+      }
+      return this.applyModify(existing, { triggerPrice: trigger });
     }
-    const qty = Math.abs(t.pos.quantity);
-    await this.prepareOrder(ins, side, qty, t.pos.product, { ...d, orderType: "SL-M", price: undefined }, t.inferred, trigger);
+    await this.prepareOrder(ins, side, Math.abs(pos.quantity), pos.product, { ...d, orderType: "SL-M", price: undefined }, trigger);
   }
 
   private async modifyFlow(d: ParsedIntent) {
-    const b = this.d.broker();
     if (this.ctx.lastAction === "SET_SL" && (d.price !== undefined || d.slTrigger !== undefined || d.slToCost)) {
       return this.stopLossFlow({ ...d, action: "SET_SL", slTrigger: d.slTrigger ?? d.price, reference: true });
     }
-    const last = (await b.orders()).find((o) => o.id === this.ctx.orderId);
+    const { orders, positions } = await this.d.snapshot();
+    const last = orders.find((o) => o.id === this.ctx.orderId);
     if (!last) { this.reset(); return this.reply("Which order do you mean? I don't have a recent order to change.", "completed"); }
     const ins = this.d.resolver().get(last.tradingsymbol);
     if (!ins) { this.reset(); return this.reply("I can't find that instrument any more.", "error"); }
     let newQty: number | undefined;
     if (d.quantity !== undefined) {
-      if (d.unit === "LOTS" || (d.unit === undefined && ins.instrumentType !== "EQ")) newQty = d.quantity * ins.lotSize;
-      else newQty = d.quantity;
+      const unit = d.unit ?? (ins.instrumentType === "EQ" ? "SHARES" : this.guessUnit(d.quantity, ins));
+      newQty = unit === "LOTS" ? d.quantity * ins.lotSize : d.quantity;
       if (newQty % ins.lotSize !== 0) { this.reset(); return this.reply(`Quantity must be a multiple of the lot size, ${ins.lotSize}.`, "error"); }
     }
     if (newQty === undefined && d.price === undefined) return this.askUser({ slot: "quantity", question: "What should I change it to?" });
-    if (["OPEN", "PARTIAL", "TRIGGER_PENDING"].includes(last.status)) {
-      const lotsTxt = newQty !== undefined && ins.instrumentType !== "EQ" ? ` (${newQty / ins.lotSize} lots)` : "";
-      const say = `Change your ${last.tradingsymbol} order to ${newQty !== undefined ? `${newQty} quantity${lotsTxt}` : ""}${d.price !== undefined ? ` at ${inr(d.price)}` : ""}.`;
-      return this.queueModify(last.id, { quantity: newQty, price: d.price }, say, true);
+    if (OPEN_STATES.includes(last.status)) {
+      const settings = this.d.risk();
+      const q = newQty ?? last.quantity;
+      const value = (d.price ?? last.price ?? this.d.market().ltp(ins.tradingsymbol) ?? 0) * q;
+      const lots = ins.instrumentType === "EQ" ? null : q / ins.lotSize;
+      const over = !settings ? "Risk limits are not set yet." : q > settings.maxQuantity ? `Quantity ${q} is above your limit of ${settings.maxQuantity}.`
+        : lots !== null && lots > settings.maxLots ? `${lots} lots is above your limit of ${settings.maxLots} lots per order.`
+          : value > settings.maxOrderValue ? `Order value ${inr(value)} is above your maximum order value of ${inr(settings.maxOrderValue)}.` : null;
+      if (over) { this.reset(); return this.reply(`I can't change it. ${over}`, "error"); }
+      return this.applyModify(last, { quantity: newQty, price: d.price });
     }
     if (last.status === "COMPLETE" && newQty !== undefined) {
-      const pos = (await b.positions()).find((p) => p.tradingsymbol === last.tradingsymbol && p.quantity !== 0);
+      const pos = positions.find((p) => p.tradingsymbol === last.tradingsymbol && p.quantity !== 0);
       if (!pos) { this.reset(); return this.reply("That position is already closed.", "completed"); }
       const diff = Math.abs(pos.quantity) - newQty;
       if (diff === 0) { this.reset(); return this.reply(`Your position is already ${newQty}.`, "completed"); }
       const side = (pos.quantity > 0) === (diff > 0) ? "SELL" : "BUY";
-      this.reply(`That order already filled. I'll ${side === "SELL" ? "sell" : "buy"} ${Math.abs(diff)} at market to bring the position to ${newQty}.`);
-      return this.prepareOrder(ins, side, Math.abs(diff), pos.product, { ...d, orderType: "MARKET" }, true);
+      return this.prepareOrder(ins, side, Math.abs(diff), pos.product, { ...d, orderType: "MARKET" }, undefined, `That order already filled, so I'll ${side === "SELL" ? "sell" : "buy"} ${Math.abs(diff)} at market to bring the position to ${newQty}.`);
     }
     this.reset();
     this.reply(`That order is ${last.status.toLowerCase()}, so it can't be changed.`, "completed");
   }
 
-  private async queueModify(orderId: string, changes: { quantity?: number; price?: number; triggerPrice?: number }, say: string, _inferred: boolean) {
-    // Context-derived changes always get a confirmation.
-    this.pending = { kind: "modify", orderId, changes, expires: this.now() + CONFIRM_WINDOW_MS, say };
+  /** Changes an open order right away (checked against your limits by the caller). */
+  private async applyModify(order: Order, changes: { quantity?: number; price?: number; triggerPrice?: number }) {
     this.reset();
-    this.reply(`${say} Say confirm.`, "clarification");
+    this.busy = true; this.state("executing");
+    try {
+      const o = await this.d.broker().modifyOrder(order.id, changes);
+      this.ctx = { ...this.ctx, orderId: o.id, at: this.now() };
+      void this.d.refresh().catch(() => undefined);
+      const name = this.nameOf(o.tradingsymbol);
+      this.reply(o.orderType === "SL-M" || o.triggerPrice
+        ? `Done. Stop loss on ${name} moved to ${inr(o.triggerPrice ?? changes.triggerPrice ?? 0)}.`
+        : `Done. ${name} order is now ${o.quantity} quantity${o.price ? ` at ${inr(o.price)}` : ""}.`, "completed");
+    } catch (e) { this.reply(`Couldn't change the order: ${(e as Error).message}`, "error"); }
+    finally { this.busy = false; }
+  }
+
+  /**
+   * Lots or quantity when the trader says just a number for F&O (same rule as the Buddy desktop app):
+   * below one lot size it means lots ("2" = 2 lots); a whole multiple of the lot size means quantity ("150" = 2 lots of 75).
+   */
+  private guessUnit(n: number, ins: Instrument): "LOTS" | "SHARES" | undefined {
+    if (ins.instrumentType === "EQ") return "SHARES";
+    if (n < ins.lotSize) return "LOTS";
+    if (n % ins.lotSize === 0) return "SHARES";
+    return undefined;
+  }
+
+  private async ltpOf(ins: Instrument): Promise<number | undefined> {
+    const m = this.d.market();
+    let ltp = m.ltp(ins.tradingsymbol);
+    if (ltp === undefined && m.fetchLtp) { await m.fetchLtp([ins.tradingsymbol]).catch(() => undefined); ltp = m.ltp(ins.tradingsymbol); }
+    return ltp;
   }
 
   private async orderFlow(d: ParsedIntent) {
     const resolver = this.d.resolver();
     if (d.instrumentText && d.strike === undefined && d.unit === undefined && d.quantity !== undefined && d.quantity >= 1000 && d.quantity % 50 === 0 && d.kind !== "EQ" && d.kind !== "ETF") {
       const m = resolver.matchUnderlying(d.instrumentText);
-      if ("symbol" in m && ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"].includes(m.symbol)) {
+      if ("symbol" in m && FNO_INDICES.includes(m.symbol)) {
         d.strike = d.quantity; d.quantity = undefined;
         if (!d.kind) d.kind = "OPT";
       }
     }
-    const res: Resolution = resolver.resolve(d);
+    const res: Resolution = resolver.resolve(d); // nearest expiry unless one was named
     this.trace("resolver", res.kind === "ask" ? "ask" : res.kind === "error" ? "error" : "ok", res.kind === "ask" ? res.slot : res.kind === "error" ? "no match" : res.instrument.tradingsymbol);
     if (res.kind === "ask") return this.askUser({ slot: res.slot, question: res.question, options: res.options });
     if (res.kind === "error") { this.reset(); return this.reply(res.message, "error"); }
     const ins = res.instrument;
     const fno = ins.instrumentType !== "EQ";
-    this.d.market().watch([ins.tradingsymbol]);
+    this.d.market().watch([ins.tradingsymbol]); // starts the price stream while we finish the order
 
+    // Defaults instead of questions: intraday, market, 1 lot (changeable by voice: "always carry forward").
     const prefs = this.d.prefs.get();
-    let product = d.product ?? (prefs.product === "MIS" ? "MIS" : prefs.product === "CARRY" ? (fno ? "NRML" : "CNC") : undefined);
+    let product = d.product ?? (prefs.product === "CARRY" ? (fno ? "NRML" : "CNC") : "MIS");
     if (product === "CNC" && fno) product = "NRML";
     if (product === "NRML" && !fno) product = "CNC";
     d.symbol = ins.tradingsymbol;
-    if (!product) return this.askUser({ slot: "product", question: fno ? "Intraday or carry forward?" : "Intraday or delivery?" });
     d.product = product;
-    if (!d.orderType && prefs.orderType) d.orderType = prefs.orderType;
-    if (!d.orderType) return this.askUser({ slot: "orderType", question: "Market or limit?" });
-    if (d.orderType === "LIMIT" && d.price === undefined) return this.askUser({ slot: "price", question: "At what price?" });
-    if (d.quantity === undefined) return this.askUser({ slot: "quantity", question: fno ? "How many lots?" : "How many shares?" });
-    let unit = d.unit;
-    if (!unit) {
-      if (!fno) unit = "SHARES";
-      else return this.askUser({ slot: "unit", question: `${d.quantity} lots or ${d.quantity} quantity?` });
+    if (!d.orderType && prefs.orderType !== "ASK") d.orderType = "MARKET";
+    if (!d.orderType || (d.orderType === "LIMIT" && d.price === undefined)) return this.askUser({ slot: "price", question: "At what price? Or say market." });
+    if (d.quantity === undefined) {
+      if (!fno) return this.askUser({ slot: "quantity", question: "How many shares?" });
+      d.quantity = 1; d.unit = "LOTS";
     }
+    const unit = d.unit ?? this.guessUnit(d.quantity, ins);
+    if (!unit) return this.askUser({ slot: "unit", question: `${d.quantity} lots or ${d.quantity} quantity?` });
     const check = this.needsVerification(d);
     if (check) {
-      this.verify = { field: check, stage: "repeat" };
-      return this.reply(`I couldn't confidently hear the ${check}. Could you repeat it?`, "clarification");
+      this.verify = { field: check };
+      return this.reply(`I didn't catch the ${check} clearly. Please say it again.`, "clarification");
     }
 
-    const ltp = this.d.market().ltp(ins.tradingsymbol);
+    const ltp = await this.ltpOf(ins);
     if (ltp === undefined) { this.reset(); return this.reply(`No live price for ${ins.tradingsymbol} right now.`, "error"); }
     const price = d.orderType === "LIMIT" ? d.price! : ltp;
     let qty: number;
@@ -624,12 +721,35 @@ export class Conversation {
       qty = units * ins.lotSize;
     }
     if (qty <= 0) { this.reset(); return this.reply("Quantity must be more than zero.", "error"); }
-    await this.prepareOrder(ins, d.action as "BUY" | "SELL", qty, product, d, d.reference === true);
+    await this.prepareOrder(ins, d.action as "BUY" | "SELL", qty, product, d);
   }
 
-  /** Builds the order, runs the deterministic risk engine, then executes, asks to confirm, or blocks. */
-  private async prepareOrder(ins: Instrument, side: "BUY" | "SELL", qty: number, product: OrderRequest["product"], d: ParsedIntent, fromContext: boolean, trigger?: number) {
-    const ltp = this.d.market().ltp(ins.tradingsymbol);
+  /** Runs the deterministic risk check on the in-memory snapshot. */
+  private check(req: OrderRequest, ltp: number, positions: Position[], margins: Margins, requiredMargin: number) {
+    return evaluateRisk({
+      order: req, ltp: req.triggerPrice ?? ltp, settings: this.d.risk(), positions, margins, requiredMargin,
+      realisedToday: positions.reduce((a, p) => a + p.realised, 0), unrealisedToday: positions.reduce((a, p) => a + p.unrealised, 0),
+      killSwitch: this.d.killSwitch.get(), marketOpen: this.d.market().isOpen(req.instrument),
+    });
+  }
+
+  /**
+   * Margin the order needs. Option buys and stock orders are worked out locally (premium or price x quantity);
+   * only futures and option selling ask the broker. Closing a position needs none.
+   */
+  private async requiredMargin(req: OrderRequest, ltp: number, positions: Position[]): Promise<number> {
+    const existing = positions.find((p) => p.tradingsymbol === req.instrument.tradingsymbol && p.quantity !== 0);
+    if (existing && (existing.quantity > 0) !== (req.side === "BUY") && req.quantity <= Math.abs(existing.quantity)) return 0;
+    const price = req.price ?? ltp;
+    const t = req.instrument.instrumentType;
+    if ((t === "CE" || t === "PE") && req.side === "BUY") return price * req.quantity;
+    if (t === "EQ" && req.side === "BUY") return price * req.quantity;
+    return this.d.broker().orderMargin(req, ltp);
+  }
+
+  /** Builds the order, checks it against your limits, then places it straight away or says why it can't. */
+  private async prepareOrder(ins: Instrument, side: "BUY" | "SELL", qty: number, product: OrderRequest["product"], d: ParsedIntent, trigger?: number, preface?: string) {
+    const ltp = await this.ltpOf(ins);
     if (ltp === undefined) { this.reset(); return this.reply(`No live price for ${ins.tradingsymbol} right now.`, "error"); }
     const orderType = d.orderType ?? "MARKET";
     const price = orderType === "LIMIT" && d.price !== undefined ? roundToTick(d.price, ins.tickSize, side) : null;
@@ -637,22 +757,13 @@ export class Conversation {
       instrument: ins, side, quantity: qty, lots: ins.instrumentType === "EQ" ? null : qty / ins.lotSize,
       product, orderType, price, triggerPrice: trigger ?? null, tag: newTag(),
     };
-    const b = this.d.broker();
-    const [positions, margins, requiredMargin] = await Promise.all([b.positions(), b.margins(), b.orderMargin(req, ltp)]);
-    const decision = evaluateRisk({
-      order: req, ltp: trigger ?? ltp, settings: this.d.risk(), positions, margins, requiredMargin,
-      realisedToday: positions.reduce((a, p) => a + p.realised, 0), unrealisedToday: positions.reduce((a, p) => a + p.unrealised, 0),
-      killSwitch: this.d.killSwitch.get(), marketOpen: this.d.market().isOpen(ins),
-      flags: { fromLLM: d.source === "CLAUDE", fromContext, repeatedNumber: d.repeatedNumber === true, lowConfidence: false },
-    });
+    const { positions, margins } = await this.d.snapshot();
+    const requiredMargin = await this.requiredMargin(req, ltp, positions);
+    const decision = this.check(req, ltp, positions, margins, requiredMargin);
     const summary = this.summarise(req, ltp);
-    const card: OrderCard = {
-      intentId: req.tag, summary, side, tradingsymbol: ins.tradingsymbol, quantity: qty, lots: req.lots, price: req.price, orderType,
-      product, value: Math.round(decision.orderValue), needsConfirm: decision.verdict === "CONFIRM", reason: decision.reasons.join(" "),
-    };
     this.d.audit("risk", { req: { ...req, instrument: ins.tradingsymbol }, decision });
     const n = decision.reasons.length;
-    this.trace("risk", decision.verdict === "BLOCK" ? "block" : decision.verdict === "CONFIRM" ? "confirm" : "ok", `${decision.verdict}${n ? ` · ${n} reason${n === 1 ? "" : "s"}` : ""}`);
+    this.trace("risk", decision.verdict === "BLOCK" ? "block" : "ok", `${decision.verdict}${n ? ` · ${n} reason${n === 1 ? "" : "s"}` : ""}`);
     const memory: ParsedIntent = { ...d, symbol: ins.tradingsymbol, product };
     this.reset();
     if (decision.verdict === "BLOCK") {
@@ -663,59 +774,32 @@ export class Conversation {
         : ` You can change it, for example "make it 1 lot".`;
       return this.reply(`I can't place this. ${decision.reasons.join(" ")}${hint}`, "error");
     }
-    if (decision.verdict === "CONFIRM") {
-      const high = decision.reasons.some((r) => r.includes("confirmation threshold"));
-      this.pending = { kind: "place", req, ltp, card, expires: this.now() + CONFIRM_WINDOW_MS, requireQty: high ? qty : undefined, say: summary, draft: memory };
-      this.d.send({ type: "orderCard", card });
-      return this.reply(`${summary} ${decision.reasons.join(" ")} Say ${high ? `confirm ${qty}` : "confirm"}.`, "clarification");
-    }
+    const card: OrderCard = {
+      intentId: req.tag, summary, side, tradingsymbol: ins.tradingsymbol, quantity: qty, lots: req.lots, price: req.price, orderType,
+      product, value: Math.round(decision.orderValue),
+    };
     this.d.send({ type: "orderCard", card });
     this.last = { draft: memory, at: this.now(), outcome: "placed" };
-    await this.execute(req, summary);
+    await this.execute(req, summary, preface);
   }
 
   private summarise(req: OrderRequest, ltp: number): string {
     const verb = req.orderType === "SL-M" ? "Stop loss:" : req.side === "BUY" ? "Buying" : "Selling";
     const qty = req.lots !== null ? `${req.lots} lot${req.lots === 1 ? "" : "s"} (${req.quantity} quantity)` : `${req.quantity} share${req.quantity === 1 ? "" : "s"}`;
-    const how = req.orderType === "SL-M" ? `${req.side === "SELL" ? "sell" : "buy"} at market if price hits ${inr(req.triggerPrice ?? 0)}` : req.orderType === "LIMIT" ? `limit ${inr(req.price ?? 0)}` : `market, now ${inr(ltp)}`;
+    const how = req.orderType === "SL-M" ? `${req.side === "SELL" ? "sell" : "buy"} at market if price hits ${inr(req.triggerPrice ?? 0)}` : req.orderType === "LIMIT" ? `limit ${inr(req.price ?? 0)}` : ltp ? `market, now ${inr(ltp)}` : "market";
     const product = req.product === "MIS" ? "intraday" : req.product === "CNC" ? "delivery" : "carry forward";
     return `${verb} ${qty} of ${displayName(req.instrument)}, ${how}, ${product}.`;
   }
 
-  private async confirmPending(p: ParsedIntent) {
+  private async confirmPending() {
     const pend = this.pending!;
-    if (pend.kind === "place" && pend.requireQty !== undefined && !p.numbers.includes(pend.requireQty)) {
-      this.reply(`Please say confirm ${pend.requireQty}.`, "clarification"); return;
-    }
     this.pending = null;
-    if (pend.kind === "risk") {
-      await this.d.setRisk(pend.settings);
-      this.reply("Done. Your risk limits are updated.", "completed");
-      return;
-    }
-    if (pend.kind === "modify") {
-      this.busy = true; this.state("executing");
-      try {
-        const o = await this.d.broker().modifyOrder(pend.orderId, pend.changes);
-        this.ctx = { ...this.ctx, orderId: o.id, at: this.now() };
-        await this.d.refresh();
-        this.reply(`Done. ${o.tradingsymbol} order is now ${o.quantity} quantity${o.triggerPrice ? `, trigger ${inr(o.triggerPrice)}` : o.price ? ` at ${inr(o.price)}` : ""}.`, "completed");
-      } catch (e) { this.reply(`Couldn't change the order: ${(e as Error).message}`, "error"); }
-      finally { this.busy = false; }
-      return;
-    }
-    // Stale-price guard: if the price moved more than 1% since the read-back, read it again.
-    const now = this.d.market().ltp(pend.req.instrument.tradingsymbol) ?? pend.ltp;
-    if (pend.req.orderType === "MARKET" && Math.abs(now - pend.ltp) / pend.ltp > 0.01) {
-      const summary = this.summarise(pend.req, now);
-      this.pending = { ...pend, ltp: now, expires: this.now() + CONFIRM_WINDOW_MS, say: summary };
-      this.reply(`The price moved to ${inr(now)}. ${summary} Say confirm again.`, "clarification"); return;
-    }
-    this.last = { draft: pend.draft, at: this.now(), outcome: "placed" };
-    await this.execute(pend.req, pend.say);
+    await this.d.setRisk(pend.settings);
+    this.reply("Done. Your risk limits are updated.", "completed");
   }
 
-  private async execute(req: OrderRequest, summary: string) {
+  /** Sends the order once (never resent), then speaks the result. The portfolio reloads in the background. */
+  private async execute(req: OrderRequest, summary: string, preface?: string) {
     this.busy = true;
     this.state("executing");
     try {
@@ -740,38 +824,64 @@ export class Conversation {
       this.d.audit("order", order);
       this.trace("broker", order.status === "REJECTED" ? "error" : "ok", `${b.name} · ${order.status}`);
       this.ctx = { symbol: req.instrument.tradingsymbol, orderId: order.id, lastAction: req.orderType === "SL-M" ? "SET_SL" : req.side, at: this.now() };
-      await this.d.refresh();
-      this.d.send({ type: "orderCard", card: null });
-      this.reply(this.describeResult(order, summary), order.status === "REJECTED" ? "error" : "completed");
+      if (!this.isFinal(order)) this.tracking.set(order.id, { until: this.now() + 60_000, summary });
+      const text = order.status === "SUBMITTED" && req.orderType === "MARKET" ? `Order sent: ${this.shortSummary(req)}` : this.describeResult(order, summary);
+      this.reply(preface ? `${preface} ${text}` : text, order.status === "REJECTED" ? "error" : "completed");
+      void this.d.refresh().catch(() => undefined);
     } finally {
       this.busy = false;
       this.d.send({ type: "orderCard", card: null });
     }
   }
 
+  /** "buying 2 lots of NIFTY 24000 CE · 1 Dec." Kept short: the fill is announced right after. */
+  private shortSummary(req: OrderRequest): string {
+    const qty = req.lots !== null ? `${req.lots} lot${req.lots === 1 ? "" : "s"}` : `${req.quantity} share${req.quantity === 1 ? "" : "s"}`;
+    return `${req.side === "BUY" ? "buying" : "selling"} ${qty} of ${displayName(req.instrument)}.`;
+  }
+
+  private isFinal(o: Order) { return ["COMPLETE", "REJECTED", "CANCELLED", "TRIGGER_PENDING"].includes(o.status) || (o.status === "OPEN" && o.orderType === "LIMIT"); }
+
+  private nameOf(symbol: string) { const known = this.d.resolver().get(symbol); return known ? displayName(known) : prettySymbol(symbol); }
+
   private describeResult(o: Order, summary: string): string {
     const verb = o.side === "BUY" ? "Bought" : "Sold";
-    const known = this.d.resolver().get(o.tradingsymbol);
-    o = { ...o, tradingsymbol: known ? displayName(known) : prettySymbol(o.tradingsymbol) };
+    const name = this.nameOf(o.tradingsymbol);
     switch (o.status) {
-      case "COMPLETE": return `Done. ${verb} ${o.filledQuantity} ${o.tradingsymbol} at ${inr(o.averagePrice)}.`;
-      case "PARTIAL": return `Partially filled: ${o.filledQuantity} of ${o.quantity} ${o.tradingsymbol} at ${inr(o.averagePrice)}. The rest is open.`;
-      case "OPEN": return `Order placed and open: ${summary}`;
-      case "TRIGGER_PENDING": return `Stop loss set for ${o.tradingsymbol} at ${inr(o.triggerPrice ?? 0)}.`;
+      case "COMPLETE": return `Done. ${verb} ${o.filledQuantity} ${name} at ${inr(o.averagePrice)}.`;
+      case "PARTIAL": return `Partially filled: ${o.filledQuantity} of ${o.quantity} ${name} at ${inr(o.averagePrice)}. The rest is open.`;
+      case "OPEN": return o.orderType === "LIMIT" ? `Limit order placed: ${summary}` : `Order sent: ${summary}`;
+      case "TRIGGER_PENDING": return `Stop loss set for ${name} at ${inr(o.triggerPrice ?? 0)}.`;
       case "REJECTED": return `The order was rejected${o.statusMessage ? `: ${o.statusMessage}` : ""}.`;
       case "CANCELLED": return "The order was cancelled.";
-      default: return `Order submitted: ${summary} Waiting for the broker.`;
+      default: return `Order sent: ${summary}`;
     }
   }
 
-  /** Button presses from the order card. */
-  async confirmButton() { if (this.pending) await this.confirmPending({ numbers: this.pending.kind === "place" && this.pending.requireQty ? [this.pending.requireQty] : [], source: "RULES", raw: "button", confirm: "YES" }); }
-  /** Whether a confirmation (order or limit change) is waiting, for the on-screen Confirm button. */
+  /**
+   * Called with the latest order book (websocket order updates and background refreshes).
+   * Announces fills and rejections of orders Buddy sent that weren't final when placed.
+   */
+  observeOrders(orders: Order[]) {
+    if (!this.tracking.size) return;
+    const now = this.now();
+    for (const [id, t] of this.tracking) {
+      const o = orders.find((x) => x.id === id);
+      if (!o) { if (now > t.until) this.tracking.delete(id); continue; }
+      if (o.status === "COMPLETE" || o.status === "REJECTED" || o.status === "CANCELLED" || o.status === "TRIGGER_PENDING") {
+        this.tracking.delete(id);
+        const text = o.status === "COMPLETE" ? `Filled. ${o.side === "BUY" ? "Bought" : "Sold"} ${o.filledQuantity} ${this.nameOf(o.tradingsymbol)} at ${inr(o.averagePrice)}.` : this.describeResult(o, t.summary);
+        this.reply(text, this.ask ? "clarification" : o.status === "REJECTED" ? "error" : "completed");
+      } else if (now > t.until) this.tracking.delete(id);
+    }
+  }
+
+  /** The on-screen Confirm button (only used for loosening a risk limit). */
+  async confirmButton() { if (this.pending) await this.confirmPending(); }
+  /** Whether a risk-limit change is waiting for "confirm". */
   get awaitingConfirm() { return this.pending !== null; }
   cancelButton() {
-    if (this.pending) {
-      if (this.pending.kind === "place") this.last = { draft: this.pending.draft, at: this.now(), outcome: "cancelled" };
-      this.pending = null; this.d.send({ type: "orderCard", card: null }); this.reply("Cancelled. Nothing was placed.", "completed");
-    } else if (this.draft) { this.reset(); this.reply("Okay, dropped that order.", "completed"); }
+    if (this.pending) { this.pending = null; this.reply("Okay, your limits are unchanged.", "completed"); }
+    else if (this.draft) { this.reset(); this.reply("Okay, dropped that order.", "completed"); }
   }
 }

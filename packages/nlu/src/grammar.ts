@@ -38,7 +38,9 @@ const FILLERS = new Set([
   "have", "has", "got", "many", "left", "bacha", "remaining", "karna", "money", "mere_paas", "paas", "kar_do",
   "instrument", "already", "told", "said", "bola", "bataya", "maine", "jo", "tha", "thi", "wala", "one_more", "again", "phir", "se",
   "jagah", "replace", "correction", "sorry", "no", "i", "meant", "mean", "matlab", "actually", "just", "only", "sirf",
+  "everything", "saare", "sare", "saari", "sabhi", "position", "off", "immediately", "fast", "jaldi", "turant",
 ]);
+const ALL_WORDS = ["all", "sab", "sabhi", "saare", "sare", "saari", "everything"];
 
 function isNum(t: string | undefined): t is string {
   return t !== undefined && /^\d+(\.\d+)?$/.test(t);
@@ -171,6 +173,8 @@ export function parseCommand(input: string): ParsedIntent {
     return true;
   });
   if (words.length > 0) intent.instrumentText = words.join(" ");
+  // "square off all", "sab nikal do": every open position, not just the last one.
+  if (intent.action === "EXIT" && !intent.instrumentText && !intent.reference && t.some((w) => ALL_WORDS.includes(w))) intent.allPositions = true;
 
   if (intent.orderType === undefined && intent.price !== undefined && intent.action !== "SET_SL" && intent.action !== "MODIFY") intent.orderType = "LIMIT";
   return intent;

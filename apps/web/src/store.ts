@@ -1,12 +1,20 @@
 import { create } from "zustand";
-import type { HealthStatus, Margins, Order, OrderCard, Position, RiskSettings, TraceStage, TraceStatus, UiState } from "@buddy/shared";
+import type { HealthStatus, Margins, Order, OrderCard, Position, RiskSettings, Timing, TraceStage, TraceStatus, UiState } from "@buddy/shared";
 
 export type Trace = Partial<Record<TraceStage, { status: TraceStatus; detail?: string; at: number }>>;
 
-export interface ChatLine { id: number; who: "trader" | "buddy"; text: string; source?: "voice" | "text"; at: number }
+export interface ChatLine { id: number; who: "trader" | "buddy"; text: string; source?: "voice" | "text"; at: number; timing?: Timing }
 
 /** Where the dashboard grid sits on screen, so the grille background can put its dots on the grid's cell corners. */
 export interface GridGeometry { left: number; top: number; pitchX: number; pitchY: number }
+
+/** How long a silence ends what you're saying. Longer waits out mid-sentence pauses; shorter answers faster. */
+export type PausePref = "patient" | "normal" | "fast";
+export const PAUSE: Record<PausePref, { label: string; frames: number }> = {
+  normal: { label: "Normal · 1 s", frames: 31 }, // 31 x 32 ms Silero v5 frames
+  fast: { label: "Fast · 0.8 s (like the desktop app)", frames: 25 },
+  patient: { label: "Patient · 2 s", frames: 63 },
+};
 
 interface BuddyState {
   connected: boolean;
@@ -28,6 +36,7 @@ interface BuddyState {
   voiceURI: string | null;
   /** Interrupt Buddy by speaking: auto = only when headphones are connected (speakers would make Buddy hear itself). */
   bargeInPref: "auto" | "on" | "off";
+  pausePref: PausePref;
   headphones: boolean;
   /** Pipeline stages reached by the latest command (Flow diagram). Cleared on each new transcript. */
   trace: Trace;
@@ -39,7 +48,7 @@ interface BuddyState {
   background: boolean;
   grid: GridGeometry | null;
   set: (p: Partial<BuddyState>) => void;
-  addChat: (who: ChatLine["who"], text: string, source?: ChatLine["source"]) => void;
+  addChat: (who: ChatLine["who"], text: string, source?: ChatLine["source"], timing?: Timing) => void;
 }
 
 let nextId = 1;
@@ -67,6 +76,7 @@ export const useBuddy = create<BuddyState>((set) => ({
   draftText: null,
   voiceURI: load<string | null>("buddy.voice", null),
   bargeInPref: load<"auto" | "on" | "off">("buddy.bargeInPref", "auto"),
+  pausePref: load<PausePref>("buddy.pausePref", "normal"),
   headphones: false,
   trace: {},
   lastDataAt: null,
@@ -75,7 +85,7 @@ export const useBuddy = create<BuddyState>((set) => ({
   background: load<boolean>("buddy.grille", true),
   grid: null,
   set: (p) => set(p),
-  addChat: (who, text, source) => set((s) => ({ chat: [...s.chat.slice(-200), { id: nextId++, who, text, source, at: Date.now() }] })),
+  addChat: (who, text, source, timing) => set((s) => ({ chat: [...s.chat.slice(-200), { id: nextId++, who, text, source, at: Date.now(), timing }] })),
 }));
 
 /** Whether speaking over Buddy should interrupt it right now. */

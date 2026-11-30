@@ -45,7 +45,7 @@ function handle(m: ServerMessage) {
     case "transcript": s.addChat("trader", m.text, m.source); s.set({ trace: {} }); break;
     case "trace": s.set({ trace: { ...s.trace, [m.stage]: { status: m.status, detail: m.detail, at: Date.now() } } }); break;
     case "reply":
-      s.addChat("buddy", m.text);
+      s.addChat("buddy", m.text, undefined, m.timing);
       if (m.speak) speak(m.text);
       break;
     case "orderCard": s.set({ card: m.card }); break;

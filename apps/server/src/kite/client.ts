@@ -130,9 +130,9 @@ export class KiteBroker implements Broker {
         trigger_price: req.triggerPrice ?? undefined, tag: req.tag,
         ...(req.orderType === "MARKET" || req.orderType === "SL-M" ? { market_protection: -1 } : {}),
       } as Parameters<Connect["placeOrder"]>[1]);
-      const history = await this.kc.getOrderHistory(res.order_id);
-      const last = history[history.length - 1];
-      return last ? this.toOrder(last) : { id: res.order_id, tag: req.tag, tradingsymbol: req.instrument.tradingsymbol, exchange: req.instrument.exchange, side: req.side, quantity: req.quantity, filledQuantity: 0, averagePrice: 0, price: req.price, triggerPrice: req.triggerPrice, orderType: req.orderType, product: req.product, status: "SUBMITTED", timestamp: new Date().toISOString() };
+      // Fire and return: no order-history round trip. The fill or rejection arrives over the Kite websocket
+      // (order_update) and Buddy announces it then.
+      return { id: res.order_id, tag: req.tag, tradingsymbol: req.instrument.tradingsymbol, exchange: req.instrument.exchange, side: req.side, quantity: req.quantity, filledQuantity: 0, averagePrice: 0, price: req.price, triggerPrice: req.triggerPrice, orderType: req.orderType, product: req.product, status: "SUBMITTED", timestamp: new Date().toISOString() };
     } catch (e) { throw mapError(e); }
   }
 

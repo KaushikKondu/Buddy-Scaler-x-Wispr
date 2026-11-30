@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { WebSocket } from "ws";
-import { BUDDY_VERSION, type ClientMessage, type HealthStatus, type RiskSettings, type ServerMessage, type TradingPrefs } from "@buddy/shared";
+import { BUDDY_VERSION, type ClientMessage, type HealthStatus, type Margins, type Order, type Position, type RiskSettings, type ServerMessage, type TradingPrefs } from "@buddy/shared";
 import { InstrumentResolver } from "@buddy/nlu";
 import { PaperBroker, type Broker } from "@buddy/broker";
 import { loadConfig, type Config } from "./config.js";
@@ -15,6 +15,7 @@ import type { MarketData } from "./market/types.js";
 import { createKite, KiteBroker, KiteMarket, nextKiteExpiry } from "./kite/client.js";
 import { IpGuard } from "./kite/ipguard.js";
 import { WhisperClient } from "./speech/whisper.js";
+import { CloudWhisper } from "./speech/cloud.js";
 import { ClaudeFallback } from "./nlu/claude.js";
 import { Conversation } from "./conversation.js";
 
@@ -40,6 +41,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   const kiteKey = () => cfg.KITE_API_KEY ?? secrets.get("KITE_API_KEY");
   const kiteSecret = () => cfg.KITE_API_SECRET ?? secrets.get("KITE_API_SECRET");
   const anthropicKey = () => cfg.ANTHROPIC_API_KEY ?? secrets.get("ANTHROPIC_API_KEY");
+  const openaiKey = () => cfg.OPENAI_API_KEY ?? secrets.get("OPENAI_API_KEY");
   let claude = new ClaudeFallback(anthropicKey(), cfg.CLAUDE_MODEL);
   const ipGuard = new IpGuard(cfg.staticIps);
 
@@ -63,7 +65,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     resolver = new InstrumentResolver(km.instruments());
     kiteBroker = new KiteBroker(kc, (s) => resolver.get(s));
     km.onTick((s, p) => paper.onTick(s, p));
-    km.orderUpdate = () => void refresh();
+    km.orderUpdate = () => { gen++; void refresh().catch(() => undefined); };
     kiteState = "connected";
   }
 
@@ -80,17 +82,28 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   const audit = (event: string, data: unknown) => { try { appendFileSync(auditFile, JSON.stringify({ t: new Date().toISOString(), event, data }) + "\n"); } catch { /* best effort */ } };
 
   const whisper = new WhisperClient(cfg.WHISPER_URL, () => resolver.vocabulary());
+  const cloudStt = new CloudWhisper(openaiKey, { baseUrl: cfg.OPENAI_BASE_URL, model: cfg.OPENAI_STT_MODEL, language: process.env.WHISPER_LANGUAGE }, () => resolver.vocabulary());
   let whisperOk = opts.whisperHealth ?? false;
   async function health(): Promise<HealthStatus> {
     return {
-      server: "ok", whisper: whisperOk ? "ok" : "unavailable", kite: kiteState, claude: claude.ready ? "ready" : "key not set",
-      market: market.source, mode, liveAllowed: cfg.ALLOW_LIVE, ipGuard: (await ipGuard.check()).status, version: BUDDY_VERSION, killSwitch,
+      server: "ok", whisper: whisperOk ? "ok" : "unavailable", openai: cloudStt.ready ? "ready" : "key not set", kite: kiteState, claude: claude.ready ? "ready" : "key not set",
+      market: market.source, mode, liveAllowed: cfg.ALLOW_LIVE, ipGuard: (await ipGuard.check()).status, version: BUDDY_VERSION,
     };
   }
 
+  // ---- portfolio snapshot ----
+  // Positions, orders and margins kept in memory. Pre-trade checks read this instead of calling the broker, so
+  // an order costs one Kite API call. It is reloaded after every order Buddy sends, on every Kite websocket
+  // order update, and in the background.
+  let snap: { positions: Position[]; orders: Order[]; margins: Margins; at: number; gen: number } | null = null;
+  let gen = 0; // bumped when something changes the portfolio; a snapshot from an older generation is stale
+  let onOrders: (orders: Order[]) => void = () => undefined;
   async function refresh() {
     const b = broker();
+    const startGen = gen;
     const [positions, orders, margins] = await Promise.all([b.positions(), b.orders(), b.margins()]);
+    snap = { positions, orders, margins, at: Date.now(), gen: startGen };
+    onOrders(orders);
     const realised = positions.reduce((a, p) => a + p.realised, 0);
     const unrealised = positions.reduce((a, p) => a + p.unrealised, 0);
     market.watch([...positions.map((p) => p.tradingsymbol), ...orders.filter((o) => ["OPEN", "TRIGGER_PENDING", "PARTIAL"].includes(o.status)).map((o) => o.tradingsymbol)]);
@@ -99,39 +112,53 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     send({ type: "pnl", realised, unrealised, total: realised + unrealised, margins });
     send({ type: "risk", settings: settings.risk ?? DEMO_RISK, dailyLossUsed: Math.max(0, -(realised + unrealised)) });
   }
-  paper.onChange(() => void refresh());
+  const snapshot = async (maxAgeMs = 5000) => {
+    if (!snap || snap.gen !== gen || Date.now() - snap.at > maxAgeMs) {
+      try { await refresh(); }
+      catch (e) { if (!snap || Date.now() - snap.at > 60_000) throw e; } // a brief broker hiccup: use the last good snapshot
+    }
+    return snap!;
+  };
+  const afterOrder = () => { gen++; return refresh(); };
+  paper.onChange(() => { gen++; void refresh().catch(() => undefined); });
   demo.onTick((s, p) => { if (market === demo) paper.onTick(s, p); });
 
   const conversation = new Conversation({
     resolver: () => resolver, market: () => market, broker, mode: () => mode, risk: () => settings.risk,
     killSwitch: { get: () => killSwitch, set: (on) => { killSwitch = on; void health().then((h) => send({ type: "health", health: h })); } },
     claude: { get ready() { return claude.ready; }, parse: (t, c) => claude.parse(t, c) },
-    send, refresh, audit,
+    send, refresh: afterOrder, snapshot, audit,
     prefs: { get: () => settings.prefs ?? {}, set: (p) => { settings.prefs = p; saveSettings(); } },
     setRisk: async (r) => { settings.risk = r; saveSettings(); await refresh(); },
     liveGate: async () => {
       if (mode !== "LIVE") return null;
       if (!cfg.ALLOW_LIVE) return "ALLOW_LIVE is not enabled.";
       if (kiteState !== "connected" || !kiteBroker) return "Kite is not connected. Please log in to Zerodha.";
-      const ip = await ipGuard.check(true);
+      const ip = await ipGuard.check(); // cached for a minute and refreshed in the background, so it adds no latency
       if (ip.status !== "match") return ip.status === "not configured" ? "No static IP is registered in settings." : `Your public IP${ip.ip ? ` ${ip.ip}` : ""} doesn't match your registered static IP.`;
       return null;
     },
   });
 
-  // Periodic price + portfolio updates.
+  onOrders = (orders) => conversation.observeOrders(orders);
+
+  // Prices go to the screen from the in-memory tick cache (no broker call). The portfolio itself reloads every
+  // 2 s for paper trading (in memory) but only every 15 s against Kite: there, websocket order updates and
+  // Buddy's own orders trigger the reloads, like the desktop app, which keeps API calls free for orders.
+  const tickMs = opts.tickMs && opts.tickMs > 0 ? Math.max(opts.tickMs, 1000) : 2000;
+  let lastRefresh = 0;
   const tickTimer = setInterval(() => {
-    const watched = new Set<string>();
-    void broker().positions().then((ps) => ps.forEach((p) => watched.add(p.tradingsymbol))).then(() => {
-      const ticks: Record<string, number> = {};
-      for (const s of watched) { const p = market.ltp(s); if (p !== undefined) ticks[s] = p; }
-      if (Object.keys(ticks).length) send({ type: "ticks", ticks });
-      return refresh();
-    }).catch(() => undefined);
-  }, opts.tickMs && opts.tickMs > 0 ? Math.max(opts.tickMs, 1000) : 2000);
+    const ticks: Record<string, number> = {};
+    for (const p of snap?.positions ?? []) { const v = market.ltp(p.tradingsymbol); if (v !== undefined) ticks[p.tradingsymbol] = v; }
+    if (Object.keys(ticks).length) send({ type: "ticks", ticks });
+    const every = broker().name === "KITE" ? 15_000 : tickMs;
+    if (Date.now() - lastRefresh >= every - 50) { lastRefresh = Date.now(); void refresh().catch(() => undefined); }
+  }, tickMs);
+  // Keep the static-IP check warm while live, so placing an order never waits for it.
+  const ipTimer = setInterval(() => { if (mode === "LIVE") void ipGuard.check(true); }, 30_000);
   const healthTimer = setInterval(async () => { whisperOk = await whisper.healthy(); send({ type: "health", health: await health() }); }, 10000);
   if (opts.whisperHealth === undefined) void whisper.healthy().then((ok) => { whisperOk = ok; });
-  app.addHook("onClose", async () => { clearInterval(tickTimer); clearInterval(healthTimer); market.stop(); demo.stop(); });
+  app.addHook("onClose", async () => { clearInterval(tickTimer); clearInterval(healthTimer); clearInterval(ipTimer); market.stop(); demo.stop(); });
 
   // ---- routes ----
   await app.register(websocket);
@@ -158,9 +185,9 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
 
   app.post<{ Body: RiskSettings }>("/api/risk", async (req, reply) => {
     const r = req.body;
-    const nums = [r?.maxOrderValue, r?.maxQuantity, r?.maxLots, r?.maxLossPerTrade, r?.dailyLossLimit, r?.maxOpenPositions, r?.maxMarginUtilisation, r?.confirmationThreshold];
+    const nums = [r?.maxOrderValue, r?.maxQuantity, r?.maxLots, r?.maxLossPerTrade, r?.dailyLossLimit, r?.maxOpenPositions, r?.maxMarginUtilisation];
     if (!r || nums.some((n) => typeof n !== "number" || !Number.isFinite(n) || n < 0) || r.maxMarginUtilisation > 1) return reply.code(400).send({ error: "Every limit must be a non-negative number; margin utilisation between 0 and 1." });
-    settings.risk = { ...r, restrictedSymbols: (r.restrictedSymbols ?? []).map((s) => s.toUpperCase()), allowShorting: !!r.allowShorting };
+    settings.risk = { maxOrderValue: r.maxOrderValue, maxQuantity: r.maxQuantity, maxLots: r.maxLots, maxLossPerTrade: r.maxLossPerTrade, dailyLossLimit: r.dailyLossLimit, maxOpenPositions: r.maxOpenPositions, maxMarginUtilisation: r.maxMarginUtilisation, restrictedSymbols: (r.restrictedSymbols ?? []).map((s) => s.toUpperCase()), allowShorting: !!r.allowShorting };
     saveSettings();
     await refresh();
     return { ok: true };
@@ -169,7 +196,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   app.post<{ Body: { on?: boolean } }>("/api/killswitch", async (req) => { killSwitch = !!req.body?.on; send({ type: "health", health: await health() }); return { killSwitch }; });
 
   app.post<{ Body: { mode?: string; confirm?: string } }>("/api/mode", async (req, reply) => {
-    if (req.body?.mode === "PAPER") { mode = "PAPER"; await refresh(); send({ type: "health", health: await health() }); return { mode }; }
+    if (req.body?.mode === "PAPER") { mode = "PAPER"; gen++; await refresh(); send({ type: "health", health: await health() }); return { mode }; }
     if (req.body?.mode !== "LIVE") return reply.code(400).send({ error: "mode must be PAPER or LIVE" });
     if (req.body.confirm !== "GO LIVE") return reply.code(400).send({ error: "Type GO LIVE to confirm." });
     if (!cfg.ALLOW_LIVE) return reply.code(403).send({ error: "Live trading is disabled. Set ALLOW_LIVE=true in .env to allow it." });
@@ -178,13 +205,15 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     const ip = await ipGuard.check(true);
     if (ip.status !== "match") return reply.code(403).send({ error: `Static IP check failed (${ip.status}).` });
     mode = "LIVE";
+    gen++;
     await refresh();
     send({ type: "health", health: await health() });
     return { mode };
   });
 
-  app.post<{ Body: { kiteApiKey?: string; kiteApiSecret?: string; anthropicApiKey?: string } }>("/api/keys", async (req) => {
+  app.post<{ Body: { kiteApiKey?: string; kiteApiSecret?: string; anthropicApiKey?: string; openaiApiKey?: string } }>("/api/keys", async (req) => {
     const b = req.body ?? {};
+    if (b.openaiApiKey !== undefined) secrets.set("OPENAI_API_KEY", b.openaiApiKey.trim());
     if (b.kiteApiKey !== undefined) secrets.set("KITE_API_KEY", b.kiteApiKey.trim());
     if (b.kiteApiSecret !== undefined) secrets.set("KITE_API_SECRET", b.kiteApiSecret.trim());
     if (b.anthropicApiKey !== undefined) { secrets.set("ANTHROPIC_API_KEY", b.anthropicApiKey.trim()); claude = new ClaudeFallback(anthropicKey(), cfg.CLAUDE_MODEL); }
@@ -235,7 +264,13 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
             send({ type: "state", state: "processing" });
             const wav = Buffer.from(msg.wavBase64, "base64");
             if (wav.length > 2_000_000) break;
-            const tr = await whisper.transcribe(wav);
+            const t0 = Date.now();
+            // Cloud first (fast), local whisper container as the fallback, like the desktop app.
+            const cloudTr = await cloudStt.transcribe(wav);
+            const tr = cloudTr ?? (await whisper.transcribe(wav));
+            const sttMs = Date.now() - t0;
+            const stt = cloudTr ? "cloud" as const : "local" as const;
+            audit("stt", { engine: stt, ms: sttMs, bytes: wav.length });
             if (!tr.ok) {
               send({ type: "trace", stage: "speech", status: tr.reason === "unavailable" ? "error" : "skip", detail: tr.reason ?? "rejected" });
               if (tr.reason === "unavailable") send({ type: "reply", text: "Speech recognition is unavailable. Please use text input.", speak: false });
@@ -244,8 +279,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
               break;
             }
             send({ type: "transcript", text: tr.text, source: "voice" });
-            send({ type: "trace", stage: "speech", status: tr.uncertainNumbers.length ? "confirm" : "ok", detail: tr.uncertainNumbers.length ? `whisper · ${tr.uncertainNumbers.length} unsure` : "whisper" });
-            await conversation.handle(tr.text, { uncertainNumbers: tr.uncertainNumbers, bargeIn: msg.bargeIn, voice: true });
+            await conversation.handle(tr.text, { uncertainNumbers: tr.uncertainNumbers, bargeIn: msg.bargeIn, voice: true, sttMs, stt });
             break;
           }
           case "confirm": await conversation.confirmButton(); break;
