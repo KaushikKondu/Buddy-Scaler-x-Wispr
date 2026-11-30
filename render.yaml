@@ -1,0 +1,23 @@
+# One-click free hosting on Render (render.com → New → Blueprint → pick this repo).
+# Runs the Buddy server + web UI from the root Dockerfile: paper trading on demo prices, no keys needed.
+# The free plan (512 MB, 0.1 CPU) is too small for the local Whisper model, so voice uses the browser's
+# own speech recognition (Chrome/Edge), or the cloud speech API if you add OPENAI_API_KEY.
+# Free services sleep after 15 minutes without visits; the next visit wakes them in about a minute.
+services:
+  - type: web
+    name: buddy
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: PORT
+        value: "3000"
+      - key: BUDDY_DATA_DIR
+        value: /data
+      # Live trading is impossible on a hosted copy: Kite only accepts orders from your registered static IP.
+      - key: ALLOW_LIVE
+        value: "false"
+      - key: OPENAI_API_KEY # optional: fast cloud speech-to-text instead of the browser's recogniser
+        sync: false

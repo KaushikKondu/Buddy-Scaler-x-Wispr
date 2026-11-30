@@ -17,6 +17,14 @@ docker compose up --build        # or: bash start-buddy.sh
 - The first build downloads a ~190 MB multilingual Whisper model for speech-to-text.
 - Click **Use demo limits** (or set your own in Settings → Risk limits). Orders are blocked until risk limits exist.
 
+## Host it free (Render)
+
+1. Sign in at [render.com](https://render.com) with GitHub (no card needed for the free plan).
+2. **New → Blueprint**, pick this repository. Render reads `render.yaml` and builds the Dockerfile.
+3. Leave `OPENAI_API_KEY` empty (or add one for faster voice) and click **Apply**. You get a public `https://buddy-….onrender.com` link.
+
+The hosted copy is paper trading on demo prices: live orders can only come from your own machine and static IP. The free plan is too small for the local Whisper model, so the mic uses the browser's speech recognition (Chrome or Edge). Free services sleep after 15 minutes without visits and take about a minute to wake. Settings reset when it sleeps. Buddy has no login, so anyone with the link can use it: don't add your Kite keys to a public copy.
+
 ## What works without keys
 
 | Feature | Without keys | With keys |
