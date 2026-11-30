@@ -12,6 +12,9 @@ const schema = z.object({
   ANTHROPIC_API_KEY: z.string().optional(),
   CLAUDE_MODEL: z.string().default("claude-haiku-4-5"),
   WHISPER_URL: z.string().default("http://localhost:8080"),
+  OPENAI_API_KEY: z.string().optional(),
+  OPENAI_BASE_URL: z.string().default("https://api.openai.com/v1"),
+  OPENAI_STT_MODEL: z.string().default("whisper-1"),
   BUDDY_DATA_DIR: z.string().default("./data"),
   WEB_DIST: z.string().optional(),
 });

@@ -5,19 +5,20 @@ import { PaperBroker } from "@buddy/broker";
 
 const NIFTY_CE: Instrument = { exchange: "NFO", tradingsymbol: "NIFTYTESTCE", name: "NIFTY", instrumentType: "CE", expiry: "2099-01-01", strike: 24000, lotSize: 75, tickSize: 0.05, instrumentToken: 1 };
 const RELIANCE: Instrument = { exchange: "NSE", tradingsymbol: "RELIANCE", name: "RELIANCE INDUSTRIES", instrumentType: "EQ", expiry: null, strike: null, lotSize: 1, tickSize: 0.05, instrumentToken: 2 };
-const LIMITS: RiskSettings = { maxOrderValue: 200000, maxQuantity: 2000, maxLots: 5, maxLossPerTrade: 5000, dailyLossLimit: 10000, maxOpenPositions: 3, maxMarginUtilisation: 0.9, confirmationThreshold: 50000, restrictedSymbols: [], allowShorting: false };
+const LIMITS: RiskSettings = { maxOrderValue: 200000, maxQuantity: 2000, maxLots: 5, maxLossPerTrade: 5000, dailyLossLimit: 10000, maxOpenPositions: 3, maxMarginUtilisation: 0.9, restrictedSymbols: [], allowShorting: false };
 const req = (o: Partial<OrderRequest> = {}): OrderRequest => ({ instrument: NIFTY_CE, side: "BUY", quantity: 75, lots: 1, product: "MIS", orderType: "MARKET", price: null, triggerPrice: null, tag: "T1", ...o });
-const base = { ltp: 100, settings: LIMITS, positions: [], margins: { available: 1_000_000, used: 0 }, requiredMargin: 7500, realisedToday: 0, unrealisedToday: 0, killSwitch: false, marketOpen: true, flags: { fromLLM: false, fromContext: false, repeatedNumber: false, lowConfidence: false } };
+const base = { ltp: 100, settings: LIMITS, positions: [], margins: { available: 1_000_000, used: 0 }, requiredMargin: 7500, realisedToday: 0, unrealisedToday: 0, killSwitch: false, marketOpen: true };
+const longPos = { tradingsymbol: "NIFTYTESTCE", exchange: "NFO" as const, product: "MIS" as const, quantity: 900, averagePrice: 100, ltp: 100, realised: 0, unrealised: 0, stopLoss: null, target: null };
 
 describe("risk engine", () => {
   it("executes a clear order within limits", () => {
     expect(evaluateRisk({ ...base, order: req() }).verdict).toBe("EXECUTE");
   });
-  it("asks to confirm above the threshold", () => {
+  it("executes a large order straight away when it is inside every limit (no confirmation step)", () => {
     const d = evaluateRisk({ ...base, order: req({ quantity: 750, lots: 10 }), settings: { ...LIMITS, maxLots: 20 } });
-    expect(d.verdict).toBe("CONFIRM");
+    expect(d.verdict).toBe("EXECUTE");
   });
-  it("blocks a hard limit even when confirmation would apply", () => {
+  it("blocks a hard limit", () => {
     const d = evaluateRisk({ ...base, order: req({ quantity: 750, lots: 10 }) });
     expect(d.verdict).toBe("BLOCK");
     expect(d.reasons.join(" ")).toContain("10 lots is above your limit of 5 lots");
@@ -35,9 +36,12 @@ describe("risk engine", () => {
     expect(evaluateRisk({ ...base, marketOpen: false, order: req() }).verdict).toBe("BLOCK");
     expect(evaluateRisk({ ...base, realisedToday: -10000, order: req() }).verdict).toBe("BLOCK");
   });
-  it("forces confirmation for LLM-parsed or context-derived orders", () => {
-    expect(evaluateRisk({ ...base, order: req(), flags: { ...base.flags, fromLLM: true } }).verdict).toBe("CONFIRM");
-    expect(evaluateRisk({ ...base, order: req(), flags: { ...base.flags, fromContext: true } }).verdict).toBe("CONFIRM");
+  it("never blocks closing a position: kill switch, size limits and daily loss limit don't apply to a square-off", () => {
+    const exit = req({ side: "SELL", quantity: 900, lots: 12 });
+    const d = evaluateRisk({ ...base, positions: [longPos], killSwitch: true, realisedToday: -50000, requiredMargin: 0, order: exit });
+    expect(d.verdict).toBe("EXECUTE");
+    // ...but selling more than you hold is still a new (short) position and is checked
+    expect(evaluateRisk({ ...base, positions: [longPos], order: req({ side: "SELL", quantity: 975, lots: 13 }) }).verdict).toBe("BLOCK");
   });
   it("is deterministic", () => {
     const a = evaluateRisk({ ...base, order: req() });

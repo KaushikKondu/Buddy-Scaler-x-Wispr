@@ -44,7 +44,7 @@ function handle(m: ServerMessage) {
       break;
     case "transcript": s.addChat("trader", m.text, m.source); break;
     case "reply":
-      s.addChat("buddy", m.text);
+      s.addChat("buddy", m.text, undefined, m.timing);
       if (m.speak) speak(m.text);
       break;
     case "orderCard": s.set({ card: m.card }); break;

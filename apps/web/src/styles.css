@@ -72,6 +72,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 .msg { display: flex; gap: 10px; align-items: flex-start; max-width: 100%; }
 .msg p { padding: 10px 14px; border-radius: 14px; max-width: min(560px, 85%); }
 .msg.trader { justify-content: flex-end; }
+.msg .timing { display: block; margin-top: 4px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .msg.trader p { background: var(--accent); color: #fff; border-bottom-right-radius: 4px; }
 .msg.trader small { opacity: .75; }
 .msg.buddy p { background: var(--card); border: 1px solid var(--line); border-bottom-left-radius: 4px; box-shadow: var(--shadow); }

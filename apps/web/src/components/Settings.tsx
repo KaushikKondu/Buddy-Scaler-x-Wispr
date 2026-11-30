@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { englishVoices, speak } from "../audio";
-import { save } from "../store";
+import { englishVoices, micOff, micOn, speak } from "../audio";
+import { PAUSE, save, type PausePref } from "../store";
 import type { RiskSettings } from "@buddy/shared";
 import { useBuddy } from "../store";
 import { api } from "../format";
@@ -16,13 +16,12 @@ const FIELDS: Array<[keyof RiskSettings, string, string]> = [
   ["dailyLossLimit", "Daily loss limit", "₹"],
   ["maxOpenPositions", "Maximum open positions", ""],
   ["maxMarginUtilisation", "Maximum margin utilisation", "0–1"],
-  ["confirmationThreshold", "Confirm orders above", "₹"],
 ];
 
 export function Settings({ onClose, demoRisk }: { onClose: () => void; demoRisk: RiskSettings | null }) {
   const { risk, riskConfigured, health, set } = useBuddy();
   const [tab, setTab] = useState<"risk" | "voice" | "broker" | "mode">(riskConfigured ? "voice" : "risk");
-  const { voiceURI, bargeInPref, headphones } = useBuddy();
+  const { voiceURI, bargeInPref, pausePref, headphones, micOn: micIsOn } = useBuddy();
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>(() => englishVoices());
   useEffect(() => {
     const synth = window.speechSynthesis;
@@ -35,7 +34,7 @@ export function Settings({ onClose, demoRisk }: { onClose: () => void; demoRisk:
   const [form, setForm] = useState<Record<string, string>>({});
   const [restricted, setRestricted] = useState("");
   const [shorting, setShorting] = useState(false);
-  const [keys, setKeys] = useState({ kiteApiKey: "", kiteApiSecret: "", anthropicApiKey: "" });
+  const [keys, setKeys] = useState({ kiteApiKey: "", kiteApiSecret: "", anthropicApiKey: "", openaiApiKey: "" });
   const [goLive, setGoLive] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
 
@@ -57,7 +56,7 @@ export function Settings({ onClose, demoRisk }: { onClose: () => void; demoRisk:
   };
   const saveKeys = async () => {
     const body = Object.fromEntries(Object.entries(keys).filter(([, v]) => v.trim() !== ""));
-    try { await api("/api/keys", body); setKeys({ kiteApiKey: "", kiteApiSecret: "", anthropicApiKey: "" }); setMsg("Saved. Keys are stored encrypted on the server and never shown again."); }
+    try { await api("/api/keys", body); setKeys({ kiteApiKey: "", kiteApiSecret: "", anthropicApiKey: "", openaiApiKey: "" }); setMsg("Saved. Keys are stored encrypted on the server and never shown again."); }
     catch (e) { setMsg((e as Error).message); }
   };
   const setMode = async (mode: "PAPER" | "LIVE") => {
@@ -94,12 +93,22 @@ export function Settings({ onClose, demoRisk }: { onClose: () => void; demoRisk:
               </select>
             </label>
             <p className="muted small">On laptop speakers the mic can hear Buddy, so interrupting is off unless headphones are connected. You can always click "Stop speaking".</p>
+            <label className="wide"><span>End of speech</span>
+              <select value={pausePref} onChange={(e) => {
+                const v = e.target.value as PausePref; set({ pausePref: v }); save("buddy.pausePref", v);
+                if (micIsOn) { micOff(); void micOn(); } // the new pause applies when the mic restarts
+              }}>
+                {(Object.keys(PAUSE) as PausePref[]).map((k) => <option key={k} value={k}>{PAUSE[k].label}</option>)}
+              </select>
+            </label>
+            <p className="muted small">How long a silence means you've finished. Shorter is faster; longer lets you pause mid-sentence without being cut off.</p>
           </div>
         )}
 
         {tab === "risk" && (
           <div className="form">
-            <p className="lead">Every order is checked against these limits by plain code, never by AI. An order that breaks a limit is blocked.</p>
+            <p className="lead">Every order is checked against these limits by plain code, never by AI. Inside your limits an order goes straight out, with no confirmation; one that breaks a limit is blocked. Squaring off is never blocked by these limits.</p>
+            <p className="muted small">Order defaults when you don't say: intraday, market order, nearest expiry, 1 lot. Change them by voice, e.g. "always carry forward", "always ask price", "reset defaults".</p>
             {FIELDS.map(([k, label, unit]) => (
               <label key={k}><span>{label}</span><input type="number" step="any" min="0" value={form[k] ?? ""} onChange={(e) => setForm({ ...form, [k]: e.target.value })} /><em>{unit}</em></label>
             ))}
@@ -118,7 +127,7 @@ export function Settings({ onClose, demoRisk }: { onClose: () => void; demoRisk:
             <ul className="facts">
               <li><span>Market data</span><b>{health?.market === "kite" ? "Kite live" : "Demo (simulated)"}</b></li>
               <li><span>Zerodha Kite</span><b>{health?.kite}</b></li>
-              <li><span>Speech-to-text</span><b>{DEMO ? "Browser (demo)" : health?.whisper}</b></li>
+              <li><span>Speech-to-text</span><b>{DEMO ? "Browser (demo)" : `${health?.openai === "ready" ? "cloud (fast)" : "cloud: key not set"} · local ${health?.whisper}`}</b></li>
               <li><span>Claude fallback</span><b>{health?.claude}</b></li>
               <li><span>Static IP check</span><b>{health?.ipGuard}</b></li>
               <li><span>Version</span><b>page {BUDDY_VERSION}{health?.version && health.version !== BUDDY_VERSION ? ` · server ${health.version} (reload or rebuild)` : ""}</b></li>
@@ -133,6 +142,7 @@ export function Settings({ onClose, demoRisk }: { onClose: () => void; demoRisk:
             <label><span>Kite API key</span><input value={keys.kiteApiKey} onChange={(e) => setKeys({ ...keys, kiteApiKey: e.target.value })} autoComplete="off" /><em /></label>
             <label><span>Kite API secret</span><input type="password" value={keys.kiteApiSecret} onChange={(e) => setKeys({ ...keys, kiteApiSecret: e.target.value })} autoComplete="off" /><em /></label>
             <label><span>Anthropic API key</span><input type="password" value={keys.anthropicApiKey} onChange={(e) => setKeys({ ...keys, anthropicApiKey: e.target.value })} autoComplete="off" /><em /></label>
+            <label><span>OpenAI API key</span><input type="password" value={keys.openaiApiKey} onChange={(e) => setKeys({ ...keys, openaiApiKey: e.target.value })} autoComplete="off" placeholder="fast cloud speech-to-text" /><em /></label>
             <div className="row">
               <button className="primary" onClick={() => void saveKeys()}>Save keys</button>
               <a className={`button ghost ${health?.kite === "not configured" ? "disabled" : ""}`} href="/api/kite/login">Log in to Zerodha</a>
@@ -140,7 +150,7 @@ export function Settings({ onClose, demoRisk }: { onClose: () => void; demoRisk:
             <ul className="facts">
               <li><span>Market data</span><b>{health?.market === "kite" ? "Kite live" : "Demo (simulated)"}</b></li>
               <li><span>Zerodha Kite</span><b>{health?.kite}</b></li>
-              <li><span>Speech-to-text</span><b>{DEMO ? "Browser (demo)" : health?.whisper}</b></li>
+              <li><span>Speech-to-text</span><b>{DEMO ? "Browser (demo)" : `${health?.openai === "ready" ? "cloud (fast)" : "cloud: key not set"} · local ${health?.whisper}`}</b></li>
               <li><span>Claude fallback</span><b>{health?.claude}</b></li>
               <li><span>Static IP check</span><b>{health?.ipGuard}</b></li>
               <li><span>Version</span><b>page {BUDDY_VERSION}{health?.version && health.version !== BUDDY_VERSION ? ` · server ${health.version} (reload or rebuild)` : ""}</b></li>

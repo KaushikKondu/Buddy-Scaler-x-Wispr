@@ -1,6 +1,6 @@
 // Web demo backend: runs Buddy's real conversation engine, parser, resolver, risk engine and
 // paper broker inside the browser, on simulated prices. No Kite, Whisper or Claude in this mode.
-import { BUDDY_VERSION, type ClientMessage, type HealthStatus, type RiskSettings, type ServerMessage, type TradingPrefs } from "@buddy/shared";
+import { BUDDY_VERSION, type ClientMessage, type HealthStatus, type Margins, type Order, type Position, type RiskSettings, type ServerMessage, type TradingPrefs } from "@buddy/shared";
 import { InstrumentResolver } from "@buddy/nlu";
 import { PaperBroker } from "@buddy/broker";
 import { DEMO_RISK } from "@buddy/risk";
@@ -22,7 +22,7 @@ export class LocalServer {
       liveGate: async () => "Live trading isn't available in the web demo.", risk: () => this.risk,
       killSwitch: { get: () => this.kill, set: (on) => { this.kill = on; } },
       claude: { ready: false, parse: async () => null },
-      send: (m) => this.emit(m), refresh: () => this.refresh(), audit: () => undefined,
+      send: (m) => this.emit(m), refresh: () => this.refresh(), snapshot: () => this.snapshot(), audit: () => undefined,
       prefs: { get: () => this.prefs, set: (p) => { this.prefs = p; } },
       setRisk: async (r) => { this.risk = r; await this.refresh(); },
     });
@@ -33,11 +33,17 @@ export class LocalServer {
   }
 
   health(): HealthStatus {
-    return { server: "ok", whisper: "unavailable", kite: "not configured", claude: "key not set", market: "demo", mode: "PAPER", liveAllowed: false, ipGuard: "not configured", version: BUDDY_VERSION };
+    return { server: "ok", whisper: "unavailable", openai: "key not set", kite: "not configured", claude: "key not set", market: "demo", mode: "PAPER", liveAllowed: false, ipGuard: "not configured", version: BUDDY_VERSION };
+  }
+
+  private async snapshot(): Promise<{ positions: Position[]; orders: Order[]; margins: Margins }> {
+    const [positions, orders, margins] = await Promise.all([this.paper.positions(), this.paper.orders(), this.paper.margins()]);
+    return { positions, orders, margins };
   }
 
   private async refresh() {
-    const [positions, orders, margins] = await Promise.all([this.paper.positions(), this.paper.orders(), this.paper.margins()]);
+    const { positions, orders, margins } = await this.snapshot();
+    this.conv.observeOrders(orders);
     const realised = positions.reduce((a, p) => a + p.realised, 0);
     const unrealised = positions.reduce((a, p) => a + p.unrealised, 0);
     this.market.watch([...positions.map((p) => p.tradingsymbol), ...orders.filter((o) => ["OPEN", "TRIGGER_PENDING", "PARTIAL"].includes(o.status)).map((o) => o.tradingsymbol)]);
@@ -83,7 +89,7 @@ export class LocalServer {
       }
       case "/api/risk": {
         const r = body as RiskSettings;
-        const nums = [r?.maxOrderValue, r?.maxQuantity, r?.maxLots, r?.maxLossPerTrade, r?.dailyLossLimit, r?.maxOpenPositions, r?.maxMarginUtilisation, r?.confirmationThreshold];
+        const nums = [r?.maxOrderValue, r?.maxQuantity, r?.maxLots, r?.maxLossPerTrade, r?.dailyLossLimit, r?.maxOpenPositions, r?.maxMarginUtilisation];
         if (!r || nums.some((n) => typeof n !== "number" || !Number.isFinite(n) || n < 0) || r.maxMarginUtilisation > 1) throw new Error("Every limit must be a non-negative number; margin utilisation between 0 and 1.");
         this.risk = { ...r, restrictedSymbols: (r.restrictedSymbols ?? []).map((s) => s.toUpperCase()), allowShorting: !!r.allowShorting };
         await this.refresh();

@@ -169,9 +169,9 @@ export class InstrumentResolver {
     if (kind === "OPT" && !intent.optionType) return { kind: "ask", slot: "optionType", question: "Call or put?", options: [{ label: "Call", value: "CE" }, { label: "Put", value: "PE" }] };
     const nextThree = expiries.slice(0, 3);
     const expiryOptions = nextThree.map((e) => ({ label: speakDate(e), value: e }));
-    if (!intent.expiryText) return { kind: "ask", slot: "expiry", question: `Which expiry: ${expiryOptions.map((o) => o.label).join(", ")}?`, options: expiryOptions };
-    const expiry = this.matchExpiry(intent.expiryText, expiries);
-    if (!expiry) return { kind: "ask", slot: "expiry", question: `I don't see an expiry on ${intent.expiryText}. Which one: ${expiryOptions.map((o) => o.label).join(", ")}?`, options: expiryOptions };
+    // Nearest expiry unless the trader names one ("next week", "monthly", "30 December").
+    const expiry = intent.expiryText ? this.matchExpiry(intent.expiryText, expiries) : expiries[0];
+    if (!expiry) return { kind: "ask", slot: "expiry", question: `I don't see an expiry on ${intent.expiryText ?? "that date"}. Which one: ${expiryOptions.map((o) => o.label).join(", ")}?`, options: expiryOptions };
     if (kind === "FUT") {
       const fut = this.derivatives.get(underlying)!.find((i) => i.instrumentType === "FUT" && i.expiry === expiry);
       return fut ? { kind: "instrument", instrument: fut } : { kind: "error", message: "That future isn't listed." };
