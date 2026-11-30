@@ -39,6 +39,7 @@ export interface ParsedIntent {
   slTrigger?: number;
   slToCost?: boolean;
   fraction?: number; // "aadha" = 0.5
+  allPositions?: boolean; // "square off all", "sab nikal do"
   reference?: boolean; // "it", "that", "isko"
   query?: QueryKind;
   confirm?: "YES" | "NO";
@@ -51,10 +52,16 @@ export interface ParsedIntent {
 }
 
 /** Bumped with every change; shown in the UI and /api/health so a stale server or page is obvious. */
-export const BUDDY_VERSION = "0.6.0 · 29 Nov 2026";
+export const BUDDY_VERSION = "0.7.0 · 30 Nov 2026";
 
-/** Defaults the trader set by voice ("always intraday", "default market"). Used only when they don't say it. */
-export interface TradingPrefs { product?: "MIS" | "CARRY"; orderType?: "MARKET" }
+/**
+ * Order defaults, used whenever the trader doesn't say otherwise. Out of the box: intraday, market order,
+ * nearest expiry, 1 lot. Changed by voice ("always carry forward", "always ask price").
+ */
+export interface TradingPrefs { product?: "MIS" | "CARRY"; orderType?: "MARKET" | "ASK" }
+
+/** Built-in defaults, the same ones the Buddy desktop app uses. */
+export const ORDER_DEFAULTS = { product: "MIS", orderType: "MARKET", expiry: "nearest", lots: 1 } as const;
 
 const MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
 const cap = (m: string) => m.charAt(0) + m.slice(1).toLowerCase();
@@ -136,7 +143,6 @@ export interface RiskSettings {
   dailyLossLimit: number;
   maxOpenPositions: number;
   maxMarginUtilisation: number; // 0..1
-  confirmationThreshold: number; // order value in rupees
   restrictedSymbols: string[];
   allowShorting: boolean;
 }
@@ -154,6 +160,8 @@ export type UiState =
 export interface HealthStatus {
   server: "ok";
   whisper: "ok" | "unavailable";
+  /** Cloud speech-to-text (OpenAI Whisper API). Used first when a key is set; the local whisper is the fallback. */
+  openai: "key not set" | "ready";
   kite: "not configured" | "login required" | "connected";
   claude: "key not set" | "ready";
   market: "demo" | "kite";
@@ -174,15 +182,17 @@ export interface OrderCard {
   orderType: OrderType;
   product: Product;
   value: number;
-  needsConfirm: boolean;
   reason?: string;
 }
+
+/** How long a command took: speech-to-text, and from hearing it to Buddy's answer (order placed, if any). */
+export interface Timing { sttMs?: number; stt?: "cloud" | "local"; totalMs: number }
 
 /** Messages the server sends to the browser over the WebSocket. */
 export type ServerMessage =
   | { type: "state"; state: UiState }
   | { type: "transcript"; text: string; source: "voice" | "text" }
-  | { type: "reply"; text: string; speak: boolean }
+  | { type: "reply"; text: string; speak: boolean; timing?: Timing }
   | { type: "orderCard"; card: OrderCard | null }
   | { type: "positions"; positions: Position[] }
   | { type: "orders"; orders: Order[] }

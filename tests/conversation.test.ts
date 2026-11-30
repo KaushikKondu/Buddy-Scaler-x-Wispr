@@ -35,45 +35,51 @@ describe("starts without any keys", () => {
   });
 });
 
+const state = async () => (await ctx.app.inject({ url: "/api/state" })).json();
+
 describe("voice-to-order flow (paper, demo market)", () => {
-  it("Hinglish equity order with clarifications, executes in English", async () => {
-    expect(await say("Reliance ke 10 quantity buy karo")).toMatch(/Intraday or delivery/);
-    expect(await say("delivery")).toMatch(/Market or limit/);
-    const r = await say("market");
-    expect(r).toMatch(/Done\. Bought 10 RELIANCE/);
-    const pos = (await ctx.app.inject({ url: "/api/state" })).json().positions;
-    expect(pos[0]).toMatchObject({ tradingsymbol: "RELIANCE", quantity: 10, product: "CNC" });
+  it("Hinglish equity order goes straight through with the defaults: intraday, market, no confirmation", async () => {
+    const r = await say("Reliance ke 10 quantity buy karo");
+    expect(r).toMatch(/^Done\. Bought 10 RELIANCE/);
+    expect(r).not.toMatch(/confirm|Intraday or delivery|Market or limit/i);
+    expect((await state()).positions[0]).toMatchObject({ tradingsymbol: "RELIANCE", quantity: 10, product: "MIS" });
   });
 
-  it("asks for expiry, converts lots with the real lot size", async () => {
-    expect(await say("Nifty ka 24000 CE ke 2 lots le lo intraday market")).toMatch(/Which expiry/);
-    const r = await say("first");
+  it("picks the nearest expiry and converts lots with the real lot size", async () => {
+    const r = await say("Nifty ka 24000 CE ke 2 lots le lo");
     expect(r).toMatch(/Bought 150 NIFTY 24000 CE · \d+ \w+/); // 2 lots x 75 from the instrument master
+    const nearest = ctx.conversation["d"].resolver().expiries("NIFTY", "OPT")[0];
+    const sym: string = (await state()).positions[0].tradingsymbol;
+    expect(ctx.conversation["d"].resolver().get(sym)?.expiry).toBe(nearest);
   });
 
-  it("follow-up 'make that 1 lot instead' adjusts the filled position after confirmation", async () => {
-    await say("buy 2 lots nifty 24000 ce intraday market this week");
+  it("defaults to 1 lot when no quantity is said, like the desktop app", async () => {
+    expect(await say("buy nifty 24000 call")).toMatch(/Bought 75 NIFTY 24000 CE/);
+  });
+
+  it("a named expiry still wins over the default", async () => {
+    await say("buy nifty 24000 ce next week");
+    const [, second] = ctx.conversation["d"].resolver().expiries("NIFTY", "OPT");
+    const sym: string = (await state()).positions[0].tradingsymbol;
+    expect(ctx.conversation["d"].resolver().get(sym)?.expiry).toBe(second);
+  });
+
+  it("follow-up 'make that 1 lot instead' adjusts the filled position at once", async () => {
+    await say("buy 2 lots nifty 24000 ce");
     const r = await say("make that 1 lot instead");
-    expect(r).toMatch(/already filled.*sell 75/i);
-    expect(r).toMatch(/Say confirm/);
-    expect(await say("haan confirm")).toMatch(/Sold 75/);
-    const pos = (await ctx.app.inject({ url: "/api/state" })).json().positions;
-    expect(pos[0].quantity).toBe(75);
+    expect(r).toMatch(/already filled.*sell 75.*Sold 75/i);
+    expect((await state()).positions[0].quantity).toBe(75);
   });
 
-  it("modifies a pending limit order's quantity", async () => {
-    await say("buy 2 lots nifty 24000 ce intraday limit 1 this week");
-    const r = await say("make that 1 lot instead");
-    expect(r).toMatch(/Change your .* order to 75 quantity/);
-    expect(await say("confirm")).toMatch(/now 75 quantity/);
+  it("modifies an open limit order's quantity at once", async () => {
+    await say("buy 2 lots nifty 24000 ce limit 1");
+    expect(await say("make that 1 lot instead")).toMatch(/order is now 75 quantity/);
   });
 
-  it("stop loss, then 'move it' refers to the stop loss", async () => {
-    await say("buy 10 shares reliance intraday market");
-    expect(await say("set my stop loss at 1300")).toMatch(/sell at market if price hits ₹1,300.*Say confirm/);
-    expect(await say("confirm")).toMatch(/Stop loss set for RELIANCE at ₹1,300/);
-    expect(await say("move it to 1310")).toMatch(/Move the stop loss .* to ₹1,310/);
-    expect(await say("confirm")).toMatch(/trigger ₹1,310/);
+  it("stop loss, then 'move it' moves the stop loss, no confirmations", async () => {
+    await say("buy 10 shares reliance");
+    expect(await say("set my stop loss at 1300")).toMatch(/Stop loss set for RELIANCE at ₹1,300/);
+    expect(await say("move it to 1310")).toMatch(/Stop loss on RELIANCE moved to ₹1,310/);
   });
 
   it("refuses a stop loss that would trigger immediately", async () => {
@@ -84,21 +90,16 @@ describe("voice-to-order flow (paper, demo market)", () => {
   it("stop loss to cost", async () => {
     await say("buy 10 shares reliance intraday market");
     (ctx.market() as DemoMarket).setSpot("RELIANCE", 1450);
-    expect(await say("mera stop loss cost pe move kar do")).toMatch(/Say confirm/);
-    expect(await say("haan")).toMatch(/Stop loss set for RELIANCE/);
+    expect(await say("mera stop loss cost pe move kar do")).toMatch(/Stop loss set for RELIANCE/);
   });
 
-  it("exit half rounds to whole lots", async () => {
-    await say("buy 3 lots nifty 24000 ce intraday market this week");
-    expect(await say("aadha nikal do market")).toMatch(/Say confirm/); // context-derived -> confirm
-    expect(await say("confirm")).toMatch(/Sold 75/);
+  it("exit half rounds to whole lots, at market, without asking", async () => {
+    await say("buy 3 lots nifty 24000 ce");
+    expect(await say("aadha nikal do")).toMatch(/Sold 75/);
   });
 
-  it("orders above the confirmation threshold need 'confirm <qty>'", async () => {
-    const r = await say("buy 100 shares reliance delivery market");
-    expect(r).toMatch(/confirmation threshold/);
-    expect(await say("confirm")).toMatch(/Please say confirm 100/);
-    expect(await say("confirm 100")).toMatch(/Bought 100 RELIANCE/);
+  it("large orders inside the limits go straight through", async () => {
+    expect(await say("buy 100 shares reliance delivery")).toMatch(/Bought 100 RELIANCE/);
   });
 
   it("hard limits block, and confirmation cannot override", async () => {
@@ -117,9 +118,10 @@ describe("voice-to-order flow (paper, demo market)", () => {
     expect(await say("buy nifty 2 lots")).toMatch(/ETF, futures or option/);
   });
 
-  it("asks lots or quantity when the unit is ambiguous for F&O", async () => {
-    expect(await say("buy nifty 24000 ce 2 intraday market this week")).toMatch(/2 lots or 2 quantity/);
-    expect(await say("lots")).toMatch(/Bought 150/);
+  it("a bare number is lots below the lot size and quantity at a multiple of it", async () => {
+    expect(await say("buy nifty 24000 ce 2")).toMatch(/Bought 150/);
+    expect(await say("buy nifty 24000 ce 150")).toMatch(/Bought 150/);
+    expect(await say("buy nifty 24000 ce 100")).toMatch(/100 lots or 100 quantity/);
   });
 
   it("background chatter never trades", async () => {
@@ -142,22 +144,22 @@ describe("voice-to-order flow (paper, demo market)", () => {
 describe("real voice sessions (fragments and mishearings)", () => {
   it("'buy 24500' then 'nifty, putta' becomes a Nifty 24500 put", async () => {
     expect(await say("buy 24500")).toMatch(/Which instrument/);
-    expect(await say("nifty, putta")).toMatch(/Which expiry/);
-    expect(await say("first")).toMatch(/Intraday or carry forward/);
+    expect(await say("nifty, putta")).toMatch(/Bought 75 NIFTY 24500 PE/);
   });
   it("a fragment with an instrument but no buy/sell asks 'Buy or sell?'", async () => {
     expect(await say("nifty 50 option")).toMatch(/Buy or sell/);
     expect(await say("buy")).toMatch(/Call or put/);
-    expect(await say("put")).toMatch(/Which expiry/);
+    expect(await say("put")).toMatch(/Which strike/);
+    expect(await say("24500")).toMatch(/Bought 75 NIFTY 24500 PE/);
   });
   it("'put 24,500.' on its own asks buy or sell, then continues", async () => {
     expect(await say("put 24,500.")).toMatch(/Buy or sell/);
-    expect(await say("buy nifty")).toMatch(/Which expiry/);
+    expect(await say("buy nifty")).toMatch(/Bought 75 NIFTY 24500 PE/);
   });
   it("turning the mic off keeps the half-built order", async () => {
     expect(await say("buy nifty 24500 option")).toMatch(/Call or put/);
     ctx.conversation.micOff();
-    expect(await say("put")).toMatch(/Which expiry/);
+    expect(await say("put")).toMatch(/Bought 75 NIFTY 24500 PE/);
   });
   it("stops after asking the same thing three times", async () => {
     expect(await say("buy nifty 2 lots")).toMatch(/ETF, futures or option/);
@@ -172,35 +174,27 @@ describe("real voice sessions (fragments and mishearings)", () => {
 
 describe("memory layers", () => {
   it("remembers a blocked order so a correction can fix it", async () => {
-    await say("buy nifty 24000 ce 24 lots carry forward market");
-    expect(await say("first")).toMatch(/can't place this.*make it 1 lot/);
+    expect(await say("buy nifty 24000 ce 24 lots carry forward market")).toMatch(/can't place this.*make it 1 lot/);
     expect(await say("instead of 24 by 1 lot")).toMatch(/Bought 75 NIFTY 24000 CE/);
   });
   it("'please one quantity' after a block keeps the instrument and asks for a valid lot", async () => {
     await say("buy nifty 24000 ce 24 lots carry forward market");
-    await say("first");
     expect(await say("please one quantity")).toMatch(/multiple of the lot size, 75/);
     expect(await say("1 lot")).toMatch(/Bought 75 NIFTY/);
   });
   it("'the instrument I already told' falls back to memory instead of searching for it", async () => {
     await say("buy nifty 24000 ce 24 lots carry forward market");
-    await say("first");
     expect(await say("the instrument I already told, instead of 24 by 1 lot")).toMatch(/Bought 75 NIFTY/);
   });
-  it("corrects an order that is waiting for confirmation", async () => {
-    expect(await say("buy 100 shares reliance delivery market")).toMatch(/Say confirm 100/);
-    expect(await say("make it 10 shares")).toMatch(/Bought 10 RELIANCE/);
-  });
-  it("after cancelling, 'make it 1 lot' re-proposes the same order", async () => {
-    expect(await say("buy 10 lots nifty 24000 ce intraday market this week")).toMatch(/confirm/i);
-    expect(await say("no")).toMatch(/Cancelled/);
-    expect(await say("make it 1 lot")).toMatch(/Bought 75 NIFTY 24000 CE/);
-  });
-  it("voice defaults (long-term memory) skip questions until cleared", async () => {
-    expect(await say("always intraday and market")).toMatch(/intraday and market orders/);
+  it("voice defaults (long-term memory) change the built-in defaults until reset", async () => {
+    expect(await say("always carry forward")).toMatch(/delivery or carry forward/);
     expect(await say("buy 10 shares reliance")).toMatch(/Bought 10 RELIANCE/);
-    await say("clear defaults");
-    expect(await say("buy 10 shares reliance")).toMatch(/Intraday or delivery/);
+    expect((await state()).positions[0].product).toBe("CNC");
+    expect(await say("always ask price")).toMatch(/asking for a limit price/);
+    expect(await say("buy 10 shares infy")).toMatch(/At what price/);
+    expect(await say("reset defaults")).toMatch(/intraday, market order, nearest expiry, 1 lot/);
+    expect(await say("buy 10 shares tcs")).toMatch(/Bought 10 TCS/);
+    expect((await state()).positions.find((p: { tradingsymbol: string }) => p.tradingsymbol === "TCS").product).toBe("MIS");
   });
   it("'by' in the middle of a sentence is not 'buy'", () => {
     expect(parseIntent("instead of 24 by 1 lot")).toMatchObject({ action: "MODIFY", quantity: 1, unit: "LOTS" });
@@ -209,8 +203,7 @@ describe("memory layers", () => {
 
 describe("risk limits by voice", () => {
   it("raising a limit needs a spoken confirmation, then the blocked order can go through", async () => {
-    await say("buy nifty futures 1 lot carry forward market");
-    expect(await say("first")).toMatch(/set max order value to 20 lakh/);
+    expect(await say("buy nifty futures 1 lot carry forward market")).toMatch(/set max order value to 20 lakh/);
     expect(await say("change my max order value to 20lakh")).toMatch(/from ₹5,00,000 to ₹20,00,000.*Say confirm/);
     expect(await say("confirm")).toMatch(/risk limits are updated/);
     const st = (await ctx.app.inject({ url: "/api/state" })).json();
@@ -233,26 +226,28 @@ describe("Buddy never acts on its own voice", () => {
     expect(orders).toHaveLength(0);
   });
   it("still accepts short answers that repeat words from the question", async () => {
-    expect(await say("buy 10 shares reliance")).toMatch(/Intraday or delivery/);
-    await ctx.conversation.handle("delivery", { voice: true });
-    expect(await say("market")).toMatch(/Bought 10 RELIANCE/);
+    expect(await say("buy reliance")).toMatch(/How many shares/);
+    await ctx.conversation.handle("10 shares", { voice: true });
+    expect((await state()).positions[0]).toMatchObject({ tradingsymbol: "RELIANCE", quantity: 10 });
   });
 });
 
 describe("interrupting (barge-in)", () => {
   it("drops Buddy's own words picked up while it was speaking", async () => {
-    expect(await say("buy 10 shares reliance")).toMatch(/Intraday or delivery/);
-    const echo = await ctx.app.inject({ method: "POST", url: "/api/command-test", payload: {} });
-    expect(echo.statusCode).toBe(404);
-    await ctx.conversation.handle("intraday or delivery", { bargeIn: true });
-    expect(await say("delivery")).toMatch(/Market or limit/); // the echo did not count as an answer
+    expect(await say("buy reliance")).toMatch(/How many shares/);
+    await ctx.conversation.handle("how many shares", { bargeIn: true });
+    expect((await state()).orders).toHaveLength(0); // the echo did not count as an answer
+    expect(await say("10")).toMatch(/Bought 10 RELIANCE/);
   });
-  it("never accepts a confirmation spoken over Buddy", async () => {
-    await say("buy 100 shares reliance delivery market");
+  it("never accepts a confirmation spoken over Buddy (loosening a risk limit)", async () => {
+    expect(await say("change my max order value to 20lakh")).toMatch(/Say confirm/);
     const replies: string[] = [];
-    await ctx.conversation.handle("confirm 100", { bargeIn: true });
-    expect(await say("confirm 100")).toMatch(/Bought 100 RELIANCE/);
-    void replies;
+    const d = ctx.conversation["d"]; const orig = d.send;
+    d.send = (m) => { if (m.type === "reply") replies.push(m.text); orig(m); };
+    await ctx.conversation.handle("confirm", { bargeIn: true });
+    d.send = orig;
+    expect(replies.join(" ")).toMatch(/still speaking/);
+    expect(await say("confirm")).toMatch(/risk limits are updated/);
   });
 });
 

@@ -6,6 +6,8 @@ export interface MarketData {
   ltp(symbol: string): number | undefined;
   /** Ensure live prices flow for these symbols (KiteTicker subscription; no-op for demo). */
   watch(symbols: string[]): void;
+  /** One-off price fetch for a symbol that has no tick yet (Kite REST quote). Optional: demo prices always exist. */
+  fetchLtp?(symbols: string[]): Promise<void>;
   onTick(cb: (symbol: string, ltp: number) => void): void;
   isOpen(ins: Instrument, now?: Date): boolean;
   stop(): void;

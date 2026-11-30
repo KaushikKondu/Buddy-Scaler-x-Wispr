@@ -22,6 +22,7 @@ docker compose up --build        # or: bash start-buddy.sh
 | Feature | Without keys | With keys |
 | --- | --- | --- |
 | Voice (mic toggle, VAD, local Whisper) and text input | ✅ | ✅ |
+| Fast cloud speech-to-text (~0.3–0.5 s), local Whisper as fallback | "key not set" | `OPENAI_API_KEY` (or any OpenAI-compatible API, e.g. Groq) |
 | Rules parser (English + Hinglish) | ✅ | ✅ |
 | Paper trading on simulated prices | ✅ | ✅ on real Kite prices |
 | Claude fallback for unusual phrasing | "key not set" | `ANTHROPIC_API_KEY` |
@@ -34,33 +35,40 @@ Copy `.env.example` to `.env` to add keys, or paste them in **Settings → Broke
 
 | You say | Buddy does |
 | --- | --- |
-| Reliance ke 10 quantity buy karo | Asks intraday/delivery and market/limit, then buys 10 shares |
-| Nifty ka 24000 CE ke 2 lots le lo | Asks the expiry (next 3), converts 2 lots using the real lot size |
-| Make that 1 lot instead | Modifies the open order, or offers to sell the difference if filled |
+| Reliance ke 10 quantity buy karo | Buys 10 shares at once: intraday, market |
+| Nifty ka 24000 CE ke 2 lots le lo | Buys 2 lots of the nearest expiry, using the real lot size |
+| Buy Sensex 80000 put | No quantity said: 1 lot, nearest expiry, intraday, market |
+| Make that 1 lot instead | Modifies the open order, or sells the difference if it already filled |
+| Sell my Nifty call / sell it off / book profit | Squares off that position at market, no confirmation |
+| Square off all / sab nikal do | Exits every open position at once (allowed even with the kill switch on) |
 | Set my stop loss at 180 → move it to 185 | Places, then moves, the stop loss |
 | Mera stop loss cost pe move kar do | Stop loss at your average price |
 | Aadha nikal do | Exits half the position in whole lots |
 | Aaj ka P&L kitna hua? / How much margin do I have? | Answers from broker data |
-| Buddy, stop trading | Kill switch: no new orders |
+| Buddy, stop trading | Kill switch: no new orders (square-offs still allowed) |
+| Always carry forward / always ask price / reset defaults | Changes the order defaults by voice |
 
 ## How it works
 
 ```
 Browser (localhost:3000)                 buddy container (port 3000)                    whisper container
-mic toggle → Silero VAD → WAV ──WS──▶  speech → Whisper ───────────────────────────▶  whisper.cpp server
+mic toggle → Silero VAD → WAV ──WS──▶  speech → OpenAI Whisper API (if key) or ─────▶  whisper.cpp server
                                         rules parser (Hinglish lexicon, numbers)        (multilingual model)
                                         → Claude fallback (only if key set, JSON only)
                                         → context ("it", "that", "make that 5 lots")
                                         → instrument resolver (broker instrument master)
-                                        → deterministic risk engine (EXECUTE / CONFIRM / BLOCK)
+                                        → defaults: intraday, market, nearest expiry, 1 lot
+                                        → deterministic risk engine on the in-memory snapshot (EXECUTE / BLOCK)
                                         → execution router: Paper (default) or Kite (live gate)
-English reply ◀── speechSynthesis ◀──── broker-confirmed result, positions, P&L
+English reply ◀── speechSynthesis ◀──── "Done" / "Order sent", then the fill from Kite's order updates
 ```
 
 Safety rules built into the code:
 
-- **No LLM decides risk or touches the broker.** Claude only turns text into a typed intent. Any number it returns that the trader didn't say is rejected, and Claude-parsed orders always need confirmation.
-- **Smart confirmation.** Clear, in-limit orders execute directly. Unclear numbers are re-asked. Orders above your threshold need "confirm <quantity>". Hard-limit breaches are blocked and cannot be overridden.
+- **No LLM decides risk or touches the broker.** Claude only turns text into a typed intent. Any number it returns that the trader didn't say is rejected.
+- **Fast execution, no confirmations.** Defaults fill whatever you don't say (intraday, market with market protection, nearest expiry, 1 lot). An order inside your risk limits goes out straight away; one that breaks a limit is blocked and can't be overridden. A number the speech model wasn't sure of is asked once. Loosening a risk limit by voice is the only thing that needs "confirm".
+- **One API call per order.** Positions, orders and margins live in memory, refreshed by Kite's websocket order updates and after every order, so the risk check costs nothing. Option buys and stock orders compute margin locally; only futures and option selling ask Kite. The fill is announced when Kite reports it.
+- **Square-offs are never blocked** by size, daily-loss or kill-switch limits: those exist to stop new risk, not to trap you in a position.
 - **Quantities are explicit.** Lots convert using the instrument master's lot size. "900 quantity" means 900 shares. Buddy never multiplies silently.
 - **No duplicates.** Each order has a unique tag, there's an in-flight lock, and a timeout triggers an order-book check instead of a blind retry.
 - **Buddy never hears itself.** Voice detection pauses while it speaks.
@@ -70,7 +78,7 @@ Safety rules built into the code:
 
 ```bash
 pnpm install
-pnpm test          # 66 unit + end-to-end tests (mock/paper broker, no real money)
+pnpm test          # 99 unit + end-to-end tests (mock/paper broker, no real money)
 pnpm build
 pnpm start         # http://localhost:3000 (speech needs a whisper server at WHISPER_URL)
 ```

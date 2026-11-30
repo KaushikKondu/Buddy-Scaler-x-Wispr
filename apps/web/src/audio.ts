@@ -1,5 +1,5 @@
 import type { MicVAD } from "@ricky0123/vad-web";
-import { bargeInActive, useBuddy } from "./store";
+import { bargeInActive, PAUSE, useBuddy } from "./store";
 import { DEMO, send } from "./socket";
 
 // ---------------------------------------------------------------------------
@@ -14,7 +14,10 @@ export function voiceScore(v: SpeechSynthesisVoice): number {
   let s = 0;
   if (NOVELTY.test(v.name)) s -= 500;
   if (/(premium|enhanced|neural|natural|siri)/i.test(v.name)) s += 60;
-  if (/google/i.test(v.name)) s += 35; // Chrome's online voices are smoother than the compact local ones
+  // On-device voices start speaking instantly (the desktop app uses macOS's local Samantha); Chrome's Google
+  // voices are streamed from the network and add a noticeable delay before the first word.
+  if (v.localService) s += 30;
+  if (/google/i.test(v.name)) s += 10;
   if (/microsoft .* online/i.test(v.name)) s += 40;
   if (/compact/i.test(v.name)) s -= 20;
   if (v.lang === "en-IN") s += 15;
@@ -69,7 +72,7 @@ export function speak(text: string, force = false) {
   const voice = chosenVoice();
   u.voice = voice;
   u.lang = voice?.lang ?? "en-IN";
-  u.rate = 1;
+  u.rate = 1.1; // ~200 words a minute, like the desktop app
   u.pitch = 1;
   const barge = bargeInActive() && !force;
   // Mark Buddy as speaking right away (onstart can fire late or not at all) and stop listening unless barge-in is on.
@@ -196,7 +199,7 @@ export async function micOn(): Promise<void> {
       onnxWASMBasePath: "/vad/",
       positiveSpeechThreshold: 0.6,
       negativeSpeechThreshold: 0.45,
-      redemptionFrames: 63, // 2 s of silence (63 x 32 ms frames) ends the utterance, so mid-sentence pauses don't cut it
+      redemptionFrames: PAUSE[useBuddy.getState().pausePref]?.frames ?? 31, // silence that ends the utterance: 1 s unless changed in Voice settings
       minSpeechFrames: 9, // ignore blips shorter than ~300 ms
       preSpeechPadFrames: 10,
       onSpeechStart: () => {

@@ -10,7 +10,7 @@ export interface Transcript {
 
 // Phrases Whisper tends to invent on silence or noise.
 const HALLUCINATIONS = [/thank(s| you) for watching/i, /subscribe/i, /^\W*(you|thank you|bye)\W*$/i, /^\s*\[.*\]\s*$/, /amara\.org/i];
-const PRIMER = "Nifty ka 24000 CE 5 lot le lo. Reliance 900 quantity buy karo. Bank Nifty, Sensex, CE, PE, lots, stop loss, square off, intraday, delivery, limit, market, confirm, haan.";
+export const PRIMER = "Nifty ka 24000 CE 5 lot le lo. Reliance 900 quantity buy karo. Bank Nifty, Sensex, CE, PE, lots, stop loss, square off, intraday, delivery, limit, market, confirm, haan.";
 
 export class WhisperClient {
   constructor(private baseUrl: string, private vocabulary: () => string[] = () => []) {}
