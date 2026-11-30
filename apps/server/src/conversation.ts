@@ -1,4 +1,4 @@
-import { displayName, prettySymbol, type Instrument, type Order, type OrderCard, type OrderRequest, type ParsedIntent, type Position, type RiskSettings, type ServerMessage, type TradingPrefs, type UiState } from "@buddy/shared";
+import { displayName, prettySymbol, type Instrument, type Order, type OrderCard, type OrderRequest, type ParsedIntent, type Position, type RiskSettings, type ServerMessage, type TraceStage, type TraceStatus, type TradingPrefs, type UiState } from "@buddy/shared";
 import { mergeIntent, normalize, parseCommand, type InstrumentResolver, type Resolution } from "@buddy/nlu";
 import { evaluateRisk, roundToTick } from "@buddy/risk";
 import { BrokerError, type Broker } from "@buddy/broker";
@@ -65,6 +65,8 @@ export class Conversation {
 
   // ---------- output helpers ----------
   private state(s: UiState) { this.d.send({ type: "state", state: s }); }
+  /** Display-only breadcrumb for the pipeline diagram. Never affects decisions. */
+  private trace(stage: TraceStage, status: TraceStatus, detail?: string) { this.d.send({ type: "trace", stage, status, detail }); }
   private reply(text: string, state: UiState = "responding") {
     this.d.send({ type: "reply", text, speak: true });
     this.state(state);
@@ -145,6 +147,7 @@ export class Conversation {
     this.touched = now;
 
     let p = parseCommand(text);
+    this.trace("rules", p.action || p.confirm || this.ask || this.pending || this.verify ? "ok" : "skip", p.action ?? (p.confirm ? `confirm ${p.confirm.toLowerCase()}` : this.ask ? `answer · ${this.ask.slot}` : "no action"));
     // "the instrument I already told" etc.: words that name no instrument fall back to what we already know.
     if (p.instrumentText && !this.ask && (this.draft || this.last || this.ctx.symbol || this.pending) && this.d.resolver().isUnknown(p.instrumentText)) {
       delete p.instrumentText;
@@ -207,6 +210,7 @@ export class Conversation {
     // 4. Rules didn't understand: try the Claude fallback (if a key is set).
     if (!this.draft.action) {
       const viaClaude = this.d.claude.ready ? await this.d.claude.parse(text, await this.contextSummary()) : null;
+      this.trace("claude", !this.d.claude.ready ? "skip" : viaClaude?.action ? "ok" : "error", !this.d.claude.ready ? "key not set" : viaClaude?.action ?? "not understood");
       if (viaClaude?.action) { this.draft = viaClaude; this.d.audit("claude_fallback", viaClaude); }
       else if (this.looksLikeOrder(this.draft)) {
         this.askUser({ slot: "action", question: "Buy or sell?" });
@@ -575,6 +579,7 @@ export class Conversation {
       }
     }
     const res: Resolution = resolver.resolve(d);
+    this.trace("resolver", res.kind === "ask" ? "ask" : res.kind === "error" ? "error" : "ok", res.kind === "ask" ? res.slot : res.kind === "error" ? "no match" : res.instrument.tradingsymbol);
     if (res.kind === "ask") return this.askUser({ slot: res.slot, question: res.question, options: res.options });
     if (res.kind === "error") { this.reset(); return this.reply(res.message, "error"); }
     const ins = res.instrument;
@@ -646,6 +651,8 @@ export class Conversation {
       product, value: Math.round(decision.orderValue), needsConfirm: decision.verdict === "CONFIRM", reason: decision.reasons.join(" "),
     };
     this.d.audit("risk", { req: { ...req, instrument: ins.tradingsymbol }, decision });
+    const n = decision.reasons.length;
+    this.trace("risk", decision.verdict === "BLOCK" ? "block" : decision.verdict === "CONFIRM" ? "confirm" : "ok", `${decision.verdict}${n ? ` · ${n} reason${n === 1 ? "" : "s"}` : ""}`);
     const memory: ParsedIntent = { ...d, symbol: ins.tradingsymbol, product };
     this.reset();
     if (decision.verdict === "BLOCK") {
@@ -714,7 +721,7 @@ export class Conversation {
     try {
       if (this.d.mode() === "LIVE") {
         const reason = await this.d.liveGate();
-        if (reason) { this.reply(`Live order blocked: ${reason}`, "error"); return; }
+        if (reason) { this.trace("broker", "block", "live gate"); this.reply(`Live order blocked: ${reason}`, "error"); return; }
       }
       const b = this.d.broker();
       let order: Order | undefined;
@@ -724,12 +731,14 @@ export class Conversation {
         if (e instanceof BrokerError && (e.code === "NETWORK" || e.code === "UNKNOWN")) {
           // Outcome uncertain: never resend. Check the order book for our tag.
           order = await b.findByTag(req.tag).catch(() => undefined);
-          if (!order) { this.reply("I couldn't reach the broker and the order is not in your order book, so it was not placed. Please try again.", "error"); return; }
+          if (!order) { this.trace("broker", "error", `${b.name} · unreachable`); this.reply("I couldn't reach the broker and the order is not in your order book, so it was not placed. Please try again.", "error"); return; }
         } else {
+          this.trace("broker", "error", `${b.name} · refused`);
           this.reply(`The broker refused the order: ${(e as Error).message}`, "error"); return;
         }
       }
       this.d.audit("order", order);
+      this.trace("broker", order.status === "REJECTED" ? "error" : "ok", `${b.name} · ${order.status}`);
       this.ctx = { symbol: req.instrument.tradingsymbol, orderId: order.id, lastAction: req.orderType === "SL-M" ? "SET_SL" : req.side, at: this.now() };
       await this.d.refresh();
       this.d.send({ type: "orderCard", card: null });

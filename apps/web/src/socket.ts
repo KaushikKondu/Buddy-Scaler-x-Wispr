@@ -42,7 +42,8 @@ function handle(m: ServerMessage) {
       // While the mic is on, "idle"-like end states fall back to listening once Buddy stops talking.
       s.set({ uiState: m.state });
       break;
-    case "transcript": s.addChat("trader", m.text, m.source); break;
+    case "transcript": s.addChat("trader", m.text, m.source); s.set({ trace: {} }); break;
+    case "trace": s.set({ trace: { ...s.trace, [m.stage]: { status: m.status, detail: m.detail, at: Date.now() } } }); break;
     case "reply":
       s.addChat("buddy", m.text);
       if (m.speak) speak(m.text);
@@ -51,15 +52,15 @@ function handle(m: ServerMessage) {
     case "draft": s.set({ draftText: m.text }); break;
     case "positions": s.set({ positions: m.positions }); break;
     case "orders": s.set({ orders: m.orders }); break;
-    case "pnl": s.set({ pnl: { realised: m.realised, unrealised: m.unrealised, total: m.total, margins: m.margins } }); break;
-    case "health": s.set({ health: m.health }); break;
+    case "pnl": s.set({ pnl: { realised: m.realised, unrealised: m.unrealised, total: m.total, margins: m.margins }, lastDataAt: Date.now() }); break;
+    case "health": s.set({ health: m.health, lastHealthAt: Date.now(), ...(m.health.killSwitch !== undefined ? { killSwitch: m.health.killSwitch } : {}) }); break;
     case "risk": s.set({ risk: m.settings, dailyLossUsed: m.dailyLossUsed }); break;
     case "ticks": {
       const positions = s.positions.map((p) => {
         const ltp = m.ticks[p.tradingsymbol];
         return ltp === undefined ? p : { ...p, ltp, unrealised: Math.round((ltp - p.averagePrice) * p.quantity * 100) / 100 };
       });
-      s.set({ positions });
+      s.set({ positions, lastDataAt: Date.now() });
       break;
     }
   }

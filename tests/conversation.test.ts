@@ -277,3 +277,22 @@ describe("Claude fallback guardrail", () => {
     expect(toIntent({ understood: false }, "hello")).toBeNull();
   });
 });
+
+describe("pipeline trace (Flow diagram)", () => {
+  async function traced(text: string) {
+    const seen: Array<{ stage: string; status: string; detail?: string }> = [];
+    const conv = ctx.conversation as unknown as { d: { send: (m: { type: string }) => void } };
+    const orig = conv.d.send;
+    conv.d.send = (m) => { if (m.type === "trace") seen.push(m as unknown as (typeof seen)[number]); orig(m as never); };
+    try { await ctx.conversation.handle(text); } finally { conv.d.send = orig; }
+    return seen;
+  }
+  it("reports each stage's outcome without changing the decision", async () => {
+    const t = await traced("buy 100 shares reliance delivery market");
+    expect(t.map((x) => x.stage)).toEqual(["rules", "resolver", "risk"]);
+    expect(t.find((x) => x.stage === "risk")).toMatchObject({ status: "confirm" });
+    const blocked = await traced("buy 20 lots nifty 24000 ce intraday market this week");
+    expect(blocked.find((x) => x.stage === "risk")).toMatchObject({ status: "block" });
+    expect(blocked.some((x) => x.stage === "broker")).toBe(false);
+  });
+});

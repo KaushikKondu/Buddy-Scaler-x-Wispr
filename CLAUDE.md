@@ -1,0 +1,76 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+Buddy is a voice-first trading terminal for Zerodha. The trader speaks or types English or Hinglish, Buddy parses it into a typed intent, resolves the instrument, runs a deterministic risk check, and places the order on a paper broker (default) or Kite (live, heavily gated). Replies are always in English. The app must start with **no `.env` and no keys**. It then runs paper trading on simulated demo market data. `scripts/verify-fresh-clone.sh` and CI enforce this.
+
+## Commands
+
+pnpm monorepo, Node >= 22 (`.nvmrc`), pnpm 10.
+
+```bash
+pnpm install
+pnpm test                                   # vitest run (all tests in tests/)
+pnpm vitest run tests/nlu.test.ts           # one file
+pnpm vitest run -t "Hinglish equity order"  # one test by name
+pnpm --filter @buddy/server typecheck       # what CI typechecks
+pnpm typecheck                              # all workspaces
+pnpm build                                  # web (vite) then server (esbuild bundle to apps/server/dist)
+pnpm start                                  # node apps/server/dist/index.js on :3000; serves apps/web/dist
+pnpm dev                                    # server via tsx watch + vite on :5173 (proxies /api and /ws to :3000)
+pnpm --filter @buddy/web build:demo         # single-file HTML demo (apps/web/dist-demo), whole engine runs in-browser
+docker compose up --build                   # full stack incl. whisper container; `docker compose watch` for rebuild-on-change
+```
+
+CI (`.github/workflows/ci.yml`) runs: frozen install, server typecheck, `pnpm test`, `pnpm build`, gitleaks, then the fresh-clone docker check. A gitleaks pre-commit hook is configured.
+
+## Architecture
+
+```
+apps/server   Fastify + @fastify/websocket. app.ts wires everything; conversation.ts is the dialogue engine
+apps/web      React 18 + MUI 7 (styled as Material Design 3) + zustand UI, Silero VAD in the browser, sends WAV/text over /ws
+packages/shared  Types shared by all (ParsedIntent, OrderRequest, ServerMessage/ClientMessage, RiskSettings) + BUDDY_VERSION
+packages/nlu     normalize (Hinglish lexicon, Devanagari→Latin, spoken numbers) → grammar.parseCommand → ParsedIntent; InstrumentResolver (fuse.js over instrument master); mergeIntent
+packages/risk    evaluateRisk(): pure, deterministic EXECUTE / CONFIRM / BLOCK; DEMO_RISK
+packages/broker  Broker interface + PaperBroker + MockBroker (KiteBroker lives in apps/server/src/kite)
+```
+
+Workspace packages are consumed **as TypeScript source**: `main` points at `src/index.ts`, and each consumer aliases `@buddy/*` to the source (in `vitest.config.ts`, `apps/web/vite.config.ts` and the esbuild `--alias` flags in `apps/server/package.json`). If you add a package, add it to all three.
+
+**Request flow:** `/ws` message (`text` or `audio`) → `WhisperClient` (audio only, biased with resolver vocabulary) → `Conversation.handle()` → `normalize`/`parseCommand` → optional `ClaudeFallback` (only when rules find no action and a key is set) → slot-filling questions (`askUser`) → `InstrumentResolver` → `evaluateRisk` → `Broker.placeOrder`. Results go out through `send()` as `ServerMessage`s to every connected socket.
+
+**`Conversation` takes all of its dependencies through the injected `ConversationDeps`**: resolver, market, broker, mode, liveGate, risk, killSwitch, claude, send, prefs and so on. It has no I/O of its own. That lets the same class run in two hosts:
+- `apps/server/src/app.ts`: the real server with Kite, Whisper and Claude.
+- `apps/web/src/demo/localServer.ts`: a browser-only backend for the `VITE_DEMO` build, imported from `apps/server/src/...` by relative path. **Changes to `ConversationDeps` or to `DemoMarket` must keep this file compiling.** `apps/web/src/socket.ts` picks between the two.
+
+Conversation state is layered. Working memory is `draft`/`ask`, kept 5 min. `last` is the last blocked or cancelled attempt, so the trader can correct it ("make it 1 lot"). `ctx` holds "it/that" references for 10 min. `turns` is recent dialogue. Persistent `prefs` (voice-set defaults) are saved in `settings.json`. Pending confirmations expire after 15 s. Echo detection (`isEcho`) drops Buddy's own TTS coming back through the mic.
+
+**Web UI** (`apps/web/src`): `store.ts` (zustand) is fed only by `socket.ts`, which handles every `ServerMessage`; `audio.ts` owns mic/VAD/TTS. On top of that:
+- `theme/`: Material Design 3 on MUI. `m3-tokens.ts` is **generated** (all M3 colour roles for light and dark from the teal seed, plus harmonized success/warning/info) by `apps/web/scripts/gen-m3-tokens.mjs`, which must be run with tsx (`apps/server/node_modules/.bin/tsx apps/web/scripts/gen-m3-tokens.mjs`) because the library's ESM build has extensionless imports. Don't hand-edit that file. `theme.ts` maps the roles onto MUI and restyles components as M3 (pill buttons plus a `tonal` variant, M3 tabs, dialogs, switch, segmented buttons) using CSS-variable state layers. In components, use `role("surfaceContainerHigh")`, `layer()` and the palette names, never raw hex.
+- **Sizing is fluid, never fixed px.** The root font size scales with viewport width (`fluidRoot` in `tokens.ts`: 16px at 1920 wide, about 18.75px at 2560, capped at 20px), and spacing, type and shapes are all in rem. The dashboard has no max width, and grid row height and gap are computed from the window (`useGridMetrics` in `Dashboard.tsx`), so a 24" and a 32" monitor show the same layout. Each panel body is a CSS size container named `panel`: size panel content with `cqi` units or `@container panel` queries. TT Commons Pro is licensed and loaded from `public/fonts/` (see the README there); a missing file falls back to the system font. JetBrains Mono comes from `@fontsource`.
+- `ui/`: the house components (`ConsoleCard`, `WidgetFrame`, `Tag`, `Eyebrow`, `FreshnessMeter`, `ConfirmDialog`, `CopyButton`, `EntityText`, `backgrounds/DotGrid`). Build new UI from these rather than raw MUI styling.
+- `dashboard/`: `panels.tsx` is the registry of panels and pages (Trade · Flow · Risk) with their default 12-column layouts; `Dashboard.tsx` is the react-grid-layout grid (drag by the panel title; layouts saved per page in localStorage `buddy.layout.v1`; Auto fit, Fit window, View details, Reset layout). Panel bodies live in `dashboard/panels/` and accept `details` for the View details variant. To add a panel: write the component, register it in `PANELS`, and place it in a page's `layout`.
+- The Flow page's React Flow pipeline is driven by display-only `trace` messages that `Conversation.trace()` and `app.ts` emit at each stage. They must never affect decisions.
+
+**Market data:** `MarketData` interface (`apps/server/src/market/types.ts`), with `DemoMarket` (seeded simulated prices) or `KiteMarket`. After a Kite login, `connectKite` swaps the market, rebuilds the resolver from the real instrument master, and creates `KiteBroker`. `PaperBroker` fills against whichever market is active.
+
+**Persistence** lives in `BUDDY_DATA_DIR` (default `./data`, `/data` in docker): `settings.json` (risk + prefs), `audit.log` (JSONL of every utterance and reply), and `SecretStore` (AES-256-GCM encrypted keys pasted in the UI). Env vars override stored secrets. `config.ts` treats `.env.example` placeholder values (`your_*`, etc.) as unset.
+
+## Safety invariants (do not break)
+
+- The LLM never decides risk or touches the broker. Claude only returns a zod-validated intent. `numbersAreGrounded` rejects any number the trader didn't say, and Claude-parsed orders always set `fromLLM` and require confirmation.
+- `evaluateRisk` stays pure and deterministic. BLOCK beats CONFIRM, and a confirmation can never override a block. With no risk settings, every order is blocked.
+- Lots are converted only through the instrument's lot size. Never multiply a quantity silently.
+- Each order gets a unique tag (`newTag`), and the `busy` lock prevents duplicates. On timeout, reconcile with `findByTag` and do not retry blindly.
+- LIVE mode needs `ALLOW_LIVE=true`, a connected Kite session, a matching static IP (`IpGuard`), risk limits set, and the typed "GO LIVE" via `/api/mode`. It can never be enabled by voice. `liveGate` re-checks before every live order.
+- Keys are never echoed back to the browser. Fastify logger redaction covers key fields.
+
+## Testing
+
+Tests live in root `tests/`, not inside packages. End-to-end tests build the real app with `buildApp({ config: loadConfig({ BUDDY_DATA_DIR: tmp }), tickMs: 0, whisperHealth: false })`, set `DEMO_RISK` via `/api/risk`, then drive conversations through `POST /api/command` (`app.inject`), which returns the reply texts. New conversational behaviour should get a test in `tests/conversation.test.ts` in this style.
+
+## Versioning
+
+`BUDDY_VERSION` in `packages/shared/src/index.ts` is shown in Settings and compared between page and server to detect a stale build. Bump it when shipping user-visible changes.

@@ -1,6 +1,7 @@
 import type { MicVAD } from "@ricky0123/vad-web";
 import { bargeInActive, useBuddy } from "./store";
 import { DEMO, send } from "./socket";
+import { attachVoice, buddyWord, detachVoice } from "./voice";
 
 // ---------------------------------------------------------------------------
 // Voice output: pick the most natural voice available and speak numbers the way traders say them.
@@ -86,6 +87,7 @@ export function speak(text: string, force = false) {
       if (st.micOn && ["responding", "completed", "error"].includes(st.uiState)) st.set({ uiState: "listening" });
     }, barge ? 0 : 700);
   };
+  u.onboundary = (e) => { if (e.name === "word") buddyWord(); }; // the dial and grille pulse with each word Buddy says
   u.onend = done;
   u.onerror = done;
   synth.speak(u);
@@ -163,6 +165,8 @@ function demoMicOn() {
   };
   rec.onend = () => { if (rec && useBuddy.getState().micOn && !recPaused) { try { rec.start(); } catch { /* already started */ } } };
   try { rec.start(); } catch { /* ignore */ }
+  // The browser recogniser hides its audio, so open the mic separately just to draw the voice on the dial.
+  void navigator.mediaDevices?.getUserMedia?.({ audio: true }).then((st) => { stream = st; attachVoice(st); }).catch(() => undefined);
   s.set({ micOn: true, micError: null, uiState: "listening" });
   send({ type: "mic", on: true });
 }
@@ -216,6 +220,7 @@ export async function micOn(): Promise<void> {
       },
     });
     vad.start();
+    attachVoice(stream);
     void detectHeadphones();
     navigator.mediaDevices.addEventListener?.("devicechange", () => void detectHeadphones());
     s.set({ micOn: true, micError: null, uiState: "listening" });
@@ -231,6 +236,7 @@ export function micOff() {
   vad?.pause();
   vad?.destroy();
   vad = null;
+  detachVoice();
   stream?.getTracks().forEach((t) => t.stop());
   stream = null;
   stopSpeaking();

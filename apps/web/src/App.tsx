@@ -1,40 +1,52 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import Box from "@mui/material/Box";
+import useMediaQuery from "@mui/material/useMediaQuery";
 import type { RiskSettings } from "@buddy/shared";
-import { useBuddy } from "./store";
+import { save, useBuddy } from "./store";
 import { connect } from "./socket";
 import { api } from "./format";
 import { Header } from "./components/Header";
-import { Assistant } from "./components/Assistant";
-import { Summary } from "./components/Portfolio";
-import { Book } from "./components/Book";
 import { Settings } from "./components/Settings";
+import { Dashboard } from "./dashboard/Dashboard";
+import { DashboardContext, type DashboardActions, type SettingsTab } from "./dashboard/context";
+import { PAGES } from "./dashboard/panels";
+import { Grille } from "./ui/backgrounds/Grille";
+
+function initialPage(): string {
+  try { const v = localStorage.getItem("buddy.page"); const id = v ? (JSON.parse(v) as string) : null; return PAGES.some((p) => p.id === id) ? id! : "trade"; } catch { return "trade"; }
+}
 
 export function App() {
-  const [open, setOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
+  const [page, setPage] = useState(initialPage);
   const [demoRisk, setDemoRisk] = useState<RiskSettings | null>(null);
-  const set = useBuddy((s) => s.set);
+  const { set, riskConfigured, background } = useBuddy();
+  const reducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
 
   useEffect(() => {
     connect();
-    void api<{ risk: RiskSettings | null; demoRisk: RiskSettings }>("/api/state").then((s) => {
+    void api<{ risk: RiskSettings | null; demoRisk: RiskSettings; killSwitch?: boolean }>("/api/state").then((s) => {
       setDemoRisk(s.demoRisk);
-      set({ riskConfigured: s.risk !== null, ...(s.risk ? { risk: s.risk } : {}) });
+      set({ riskConfigured: s.risk !== null, killSwitch: !!s.killSwitch, ...(s.risk ? { risk: s.risk } : {}) });
     }).catch(() => undefined);
   }, [set]);
 
-  const useDemo = demoRisk ? () => void api("/api/risk", demoRisk).then(() => set({ riskConfigured: true, risk: demoRisk })) : undefined;
+  const actions = useMemo<DashboardActions>(() => ({
+    openSettings: (tab) => setSettingsTab(tab ?? (riskConfigured ? "voice" : "risk")),
+    goToPage: (id) => { setPage(id); save("buddy.page", id); },
+    useDemoLimits: demoRisk ? () => void api("/api/risk", demoRisk).then(() => set({ riskConfigured: true, risk: demoRisk })) : undefined,
+  }), [demoRisk, riskConfigured, set]);
 
   return (
-    <div className="app">
-      <Header onSettings={() => setOpen(true)} />
-      <main className="layout">
-        <Assistant />
-        <aside className="rail">
-          <Summary onSetLimits={() => setOpen(true)} onDemoLimits={useDemo} />
-          <Book />
-        </aside>
-      </main>
-      {open && <Settings onClose={() => setOpen(false)} demoRisk={demoRisk} />}
-    </div>
+    <DashboardContext.Provider value={actions}>
+      {background && <Grille animate={!reducedMotion} />}
+      <Box sx={{ minHeight: "100vh", display: "flex", flexDirection: "column", position: "relative", zIndex: 1 }}>
+        <Header onSettings={() => actions.openSettings()} />
+        <Box component="main" sx={{ flex: 1, px: 2, pt: 1, width: "100%" }}>
+          <Dashboard page={page} onPage={actions.goToPage} />
+        </Box>
+      </Box>
+      <Settings open={settingsTab !== null} tab={settingsTab ?? "voice"} onTab={setSettingsTab} onClose={() => setSettingsTab(null)} />
+    </DashboardContext.Provider>
   );
 }
