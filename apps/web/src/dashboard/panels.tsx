@@ -3,7 +3,6 @@ import type { Layout } from "react-grid-layout";
 import { AssistantPanel } from "./panels/AssistantPanel";
 import { OrdersPanel, PositionsPanel, useOrderCount, usePositionCount } from "./panels/BookPanels";
 import { DailyLossPanel, PnlPanel } from "./panels/MoneyPanels";
-import { PipelinePanel, usePipelineCount } from "./panels/PipelinePanel";
 import { HealthPanel, RISK_FIELD_COUNT, RiskForm, useHealthCount } from "./panels/RiskPanels";
 import { useBuddy } from "../store";
 
@@ -29,7 +28,6 @@ export const PANELS = {
   pnl: { title: "P&L and margin", component: PnlPanel, minW: 3, minH: 4 },
   positions: { title: "Positions", component: PositionsPanel, useCount: usePositionCount, minW: 3, minH: 4 },
   orders: { title: "Orders", component: OrdersPanel, useCount: useOrderCount, minW: 3, minH: 4 },
-  pipeline: { title: "Command pipeline", component: PipelinePanel, useCount: usePipelineCount, fill: true, minW: 4, minH: 5 },
   "risk-limits": { title: "Risk limits", component: RiskForm, useCount: useRiskCount, minW: 4, minH: 8 },
   "daily-loss": { title: "Daily loss", component: DailyLossPanel, minW: 3, minH: 3 },
   health: { title: "Connections", component: HealthPanel, useCount: useHealthCount, minW: 3, minH: 8 },
@@ -47,12 +45,6 @@ export const PAGES: PageDef[] = [
       { i: "pnl", x: 7, y: 0, w: 5, h: 7 },
       { i: "positions", x: 7, y: 7, w: 5, h: 5 },
       { i: "orders", x: 7, y: 12, w: 5, h: 5 },
-    ],
-  },
-  {
-    id: "flow", label: "Flow", layout: [
-      { i: "pipeline", x: 0, y: 0, w: 12, h: 6 },
-      { i: "assistant", x: 0, y: 6, w: 12, h: 11 },
     ],
   },
   {

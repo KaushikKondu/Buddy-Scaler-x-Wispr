@@ -133,7 +133,7 @@ export function Dashboard({ page, onPage }: { page: string; onPage: (id: string)
       <Grid
         key={current.id}
         layouts={layouts} breakpoints={BREAKPOINTS} cols={COLS} rowHeight={ROW} margin={[GAP, GAP]} containerPadding={[0, 0]}
-        draggableHandle=".widget-drag" compactType="vertical" isDraggable={!phone} isResizable={!phone} resizeHandles={["se"]}
+        draggableHandle=".widget-drag" compactType="vertical" isDraggable={!phone} isResizable={!phone} resizeHandles={["n", "s", "e", "w", "ne", "nw", "se", "sw"]}
         onLayoutChange={onLayoutChange} onBreakpointChange={(b) => setBp(b as keyof typeof COLS)}
       >
         {current.layout.map((l) => (
