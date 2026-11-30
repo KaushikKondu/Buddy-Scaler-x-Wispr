@@ -7,7 +7,7 @@ Talk to your trading terminal in English or Hinglish: *"Nifty ka 24000 CE ke 2 l
 ## Run it (one command, no keys needed)
 
 ```bash
-git clone https://github.com/kondu13/buddy && cd buddy
+git clone https://github.com/KaushikKondu/Buddy-Scaler-x-Wispr.git && cd Buddy-Scaler-x-Wispr
 docker compose up --build        # or: bash start-buddy.sh
 # open http://localhost:3000
 ```
