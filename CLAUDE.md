@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-Buddy is a voice-first trading terminal for Zerodha. The trader speaks or types English or Hinglish, Buddy parses it into a typed intent, resolves the instrument, runs a deterministic risk check, and places the order on a paper broker (default) or Kite (live, heavily gated). Replies are always in English. The app must start with **no `.env` and no keys**. It then runs paper trading on simulated demo market data. `scripts/verify-fresh-clone.sh` and CI enforce this.
+Buddy is a voice-first trading terminal for Zerodha. The trader speaks or types English or Hinglish, Buddy parses it into a typed intent, resolves the instrument, runs a deterministic risk check, and places the order on a paper broker (default) or Kite (live, heavily gated). Replies are always in English. The app must start with **no `.env` and no keys**. It then runs paper trading on simulated demo market data. `scripts/verify-fresh-clone.sh` checks this.
 
 ## Commands
 
@@ -15,7 +15,7 @@ pnpm install
 pnpm test                                   # vitest run (all tests in tests/)
 pnpm vitest run tests/nlu.test.ts           # one file
 pnpm vitest run -t "Hinglish equity order"  # one test by name
-pnpm --filter @buddy/server typecheck       # what CI typechecks
+pnpm --filter @buddy/server typecheck       # server only
 pnpm typecheck                              # all workspaces
 pnpm build                                  # web (vite) then server (esbuild bundle to apps/server/dist)
 pnpm start                                  # node apps/server/dist/index.js on :3000; serves apps/web/dist
@@ -24,7 +24,7 @@ pnpm --filter @buddy/web build:demo         # single-file HTML demo (apps/web/di
 docker compose up --build                   # full stack incl. whisper container; `docker compose watch` for rebuild-on-change
 ```
 
-CI (`.github/workflows/ci.yml`) runs: frozen install, server typecheck, `pnpm test`, `pnpm build`, gitleaks, then the fresh-clone docker check. A gitleaks pre-commit hook is configured.
+There is no CI workflow. Before pushing, run `pnpm typecheck && pnpm test && pnpm build`; `scripts/verify-fresh-clone.sh` checks that a fresh clone starts with no keys. A gitleaks pre-commit hook is configured.
 
 ## Architecture
 
@@ -33,7 +33,7 @@ apps/server   Fastify + @fastify/websocket. app.ts wires everything; conversatio
 apps/web      React 18 + MUI 7 (styled as Material Design 3) + zustand UI, Silero VAD in the browser, sends WAV/text over /ws
 packages/shared  Types shared by all (ParsedIntent, OrderRequest, ServerMessage/ClientMessage, RiskSettings) + BUDDY_VERSION
 packages/nlu     normalize (Hinglish lexicon, Devanagari→Latin, spoken numbers) → grammar.parseCommand → ParsedIntent; InstrumentResolver (fuse.js over instrument master); mergeIntent
-packages/risk    evaluateRisk(): pure, deterministic EXECUTE / CONFIRM / BLOCK; DEMO_RISK
+packages/risk    evaluateRisk(): pure, deterministic EXECUTE / BLOCK; DEMO_RISK
 packages/broker  Broker interface + PaperBroker + MockBroker (KiteBroker lives in apps/server/src/kite)
 ```
 
@@ -62,7 +62,7 @@ Conversation state is layered. Working memory is `draft`/`ask`, kept 5 min. `las
 ## Safety invariants (do not break)
 
 - The LLM never decides risk or touches the broker. Claude only returns a zod-validated intent. `numbersAreGrounded` rejects any number the trader didn't say, and Claude-parsed orders always set `fromLLM` and require confirmation.
-- `evaluateRisk` stays pure and deterministic. BLOCK beats CONFIRM, and a confirmation can never override a block. With no risk settings, every order is blocked.
+- `evaluateRisk` stays pure and deterministic: EXECUTE inside every limit, BLOCK otherwise, and nothing overrides a block. With no risk settings every new order is blocked; closing a position is always allowed.
 - Lots are converted only through the instrument's lot size. Never multiply a quantity silently.
 - Each order gets a unique tag (`newTag`), and the `busy` lock prevents duplicates. On timeout, reconcile with `findByTag` and do not retry blindly.
 - LIVE mode needs `ALLOW_LIVE=true`, a connected Kite session, a matching static IP (`IpGuard`), risk limits set, and the typed "GO LIVE" via `/api/mode`. It can never be enabled by voice. `liveGate` re-checks before every live order.
