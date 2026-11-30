@@ -124,7 +124,7 @@ export function HealthPanel() {
           <EntityText value={BUDDY_VERSION} label={`v${BUDDY_VERSION.split(" ")[0]}${health?.version && health.version !== BUDDY_VERSION ? " · server differs, reload" : ""}`} muted />
         </Box>
       </Box>
-      <Box sx={{ borderTop: "1px solid", borderColor: "divider", pt: 1.5, display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}>
+      <Box data-tour="kill-switch" sx={{ borderTop: "1px solid", borderColor: "divider", pt: 1.5, display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}>
         <Box sx={{ flex: 1, minWidth: "10rem" }}>
           <Eyebrow>Kill switch</Eyebrow>
           <Typography variant="body2" color="text.secondary">{killSwitch ? "On: no new orders will be placed." : "Off: orders go through your limits."}</Typography>

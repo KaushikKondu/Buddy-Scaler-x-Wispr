@@ -11,6 +11,7 @@ import { Dashboard } from "./dashboard/Dashboard";
 import { DashboardContext, type DashboardActions, type SettingsTab } from "./dashboard/context";
 import { PAGES } from "./dashboard/panels";
 import { Grille } from "./ui/backgrounds/Grille";
+import { Tour, tourSeen } from "./tour/Tour";
 
 function initialPage(): string {
   try { const v = localStorage.getItem("buddy.page"); const id = v ? (JSON.parse(v) as string) : null; return PAGES.some((p) => p.id === id) ? id! : "trade"; } catch { return "trade"; }
@@ -28,6 +29,8 @@ export function App() {
     void api<{ risk: RiskSettings | null; demoRisk: RiskSettings; killSwitch?: boolean }>("/api/state").then((s) => {
       setDemoRisk(s.demoRisk);
       set({ riskConfigured: s.risk !== null, killSwitch: !!s.killSwitch, ...(s.risk ? { risk: s.risk } : {}) });
+      // First visit in this browser: start the onboarding tour once the app knows its state.
+      if (!tourSeen()) set({ tourOpen: true, tourStep: 0 });
     }).catch(() => undefined);
   }, [set]);
 
@@ -46,6 +49,7 @@ export function App() {
           <Dashboard page={page} onPage={actions.goToPage} />
         </Box>
       </Box>
+      <Tour />
       <Settings open={settingsTab !== null} tab={settingsTab ?? "voice"} onTab={setSettingsTab} onClose={() => setSettingsTab(null)} />
     </DashboardContext.Provider>
   );

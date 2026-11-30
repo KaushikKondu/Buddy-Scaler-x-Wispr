@@ -115,8 +115,10 @@ export function AssistantPanel() {
       </Box>
 
       <Box sx={{ flex: "none", px: 2, pb: 1.25, display: "flex", alignItems: "center", gap: 2 }}>
+        <Box data-tour="dial" sx={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: 2 }}>
         <TuningDial state={state} micOn={on} speaking={speaking} reducedMotion={reducedMotion} label={dialLabel} caption={dialCaption} />
         <MagicEye pnl={pnl.total} scale={risk?.dailyLossLimit ?? 25000} />
+        </Box>
       </Box>
 
       <Box sx={{ flex: "none", borderTop: "1px solid", borderColor: "divider", px: 1.5, py: 1, display: "flex", flexDirection: "column", gap: 1 }}>
@@ -134,9 +136,10 @@ export function AssistantPanel() {
           )}
         </Box>
         {micError && <Typography variant="body2" color="warning.main">{micError}</Typography>}
-        <Box component="form" onSubmit={(e) => { e.preventDefault(); submit(text); }} sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+        <Box component="form" data-tour="composer" onSubmit={(e) => { e.preventDefault(); submit(text); }} sx={{ display: "flex", alignItems: "center", gap: 1 }}>
           <Tooltip title={on ? "Turn microphone off" : "Turn microphone on"}>
             <Fab
+              data-tour="mic"
               data-voice-origin
               size="medium" onClick={() => (on ? micOff() : void micOn())} aria-pressed={on} aria-label={on ? "Turn microphone off" : "Turn microphone on"}
               sx={{

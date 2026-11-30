@@ -7,6 +7,7 @@ import Toolbar from "@mui/material/Toolbar";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import SettingsIcon from "@mui/icons-material/SettingsOutlined";
+import HelpIcon from "@mui/icons-material/HelpOutline";
 import StopIcon from "@mui/icons-material/StopCircleOutlined";
 import { BUDDY_VERSION } from "@buddy/shared";
 import { useBuddy } from "../store";
@@ -33,7 +34,7 @@ export function Header({ onSettings }: { onSettings: () => void }) {
           <Typography variant="h4" component="span" sx={{ fontWeight: 500 }}>Buddy</Typography>
           <EntityText value={BUDDY_VERSION} label={`v${BUDDY_VERSION.split(" ")[0]}`} muted sx={{ fontSize: "0.6875rem", display: { xs: "none", sm: "inline" } }} />
         </Box>
-        <Tag tone={live ? "error" : "accent"}>{live ? "Live" : "Paper"}</Tag>
+        <Box component="span" data-tour="mode" sx={{ display: "inline-flex" }}><Tag tone={live ? "error" : "accent"}>{live ? "Live" : "Paper"}</Tag></Box>
         {killSwitch && <Tag tone="error" dot>Kill switch on</Tag>}
         <Box sx={{ display: { xs: "none", md: "flex" }, alignItems: "center", gap: 1.5, minWidth: 0 }}>
           <Tag tone={connected ? "ok" : "error"} dot>{connected ? "Connected" : "Reconnecting"}</Tag>
@@ -48,6 +49,7 @@ export function Header({ onSettings }: { onSettings: () => void }) {
             <Box component="span" sx={{ display: { xs: "none", sm: "inline" } }}>Stop trading</Box>
           </Button>
         )}
+        <Tooltip title="Take the tour"><IconButton aria-label="Take the tour" onClick={() => set({ tourOpen: true, tourStep: 0 })} sx={{ color: "text.secondary" }}><HelpIcon fontSize="small" /></IconButton></Tooltip>
         <Tooltip title="Settings"><IconButton aria-label="Settings" onClick={onSettings} sx={{ color: "text.secondary" }}><SettingsIcon fontSize="small" /></IconButton></Tooltip>
       </Toolbar>
       <ConfirmDialog

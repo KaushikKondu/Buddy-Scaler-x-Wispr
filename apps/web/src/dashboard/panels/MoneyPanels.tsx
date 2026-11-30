@@ -24,7 +24,7 @@ export function SetLimitsPrompt() {
     <Box sx={{ p: 2, borderRadius: shape.md, bgcolor: role("warningContainer"), color: role("onWarningContainer"), display: "flex", flexDirection: "column", gap: 1.5 }}>
       <Typography variant="body2">Set your risk limits to start trading. Orders are blocked until you do.</Typography>
       <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap" }}>
-        {useDemoLimits && <Button variant="contained" onClick={useDemoLimits}>Use demo limits</Button>}
+        {useDemoLimits && <Button variant="contained" data-tour="demo-limits" onClick={useDemoLimits}>Use demo limits</Button>}
         <Button variant="tonal" onClick={() => goToPage("risk")}>Set my own</Button>
       </Box>
     </Box>

@@ -47,6 +47,9 @@ interface BuddyState {
   /** Speaker-grille background (per-browser preference; on by default, static under reduced motion). */
   background: boolean;
   grid: GridGeometry | null;
+  /** Onboarding tour: open state and current step index. */
+  tourOpen: boolean;
+  tourStep: number;
   set: (p: Partial<BuddyState>) => void;
   addChat: (who: ChatLine["who"], text: string, source?: ChatLine["source"], timing?: Timing) => void;
 }
@@ -84,6 +87,8 @@ export const useBuddy = create<BuddyState>((set) => ({
   killSwitch: false,
   background: load<boolean>("buddy.grille", true),
   grid: null,
+  tourOpen: false,
+  tourStep: 0,
   set: (p) => set(p),
   addChat: (who, text, source, timing) => set((s) => ({ chat: [...s.chat.slice(-200), { id: nextId++, who, text, source, at: Date.now(), timing }] })),
 }));
