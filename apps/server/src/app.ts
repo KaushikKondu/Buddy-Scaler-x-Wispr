@@ -125,7 +125,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
 
   const conversation = new Conversation({
     resolver: () => resolver, market: () => market, broker, mode: () => mode, risk: () => settings.risk,
-    killSwitch: { get: () => killSwitch, set: (on) => { killSwitch = on; } },
+    killSwitch: { get: () => killSwitch, set: (on) => { killSwitch = on; void health().then((h) => send({ type: "health", health: h })); } },
     claude: { get ready() { return claude.ready; }, parse: (t, c) => claude.parse(t, c) },
     send, refresh: afterOrder, snapshot, audit,
     prefs: { get: () => settings.prefs ?? {}, set: (p) => { settings.prefs = p; saveSettings(); } },
@@ -179,7 +179,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     const orig = send;
     const tee = (m: ServerMessage) => { capture(m); orig(m); };
     (conversation as unknown as { d: { send: typeof send } }).d.send = tee;
-    try { send({ type: "transcript", text, source: "text" }); await conversation.handle(text); } finally { (conversation as unknown as { d: { send: typeof send } }).d.send = orig; }
+    try { send({ type: "transcript", text, source: "text" }); send({ type: "trace", stage: "speech", status: "skip", detail: "typed" }); await conversation.handle(text); } finally { (conversation as unknown as { d: { send: typeof send } }).d.send = orig; }
     return { replies };
   });
 
@@ -257,6 +257,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
         switch (msg.type) {
           case "text":
             send({ type: "transcript", text: msg.text.slice(0, 500), source: msg.source ?? "text" });
+            send({ type: "trace", stage: "speech", status: "skip", detail: msg.source === "voice" ? "browser speech" : "typed" });
             await conversation.handle(msg.text.slice(0, 500), { bargeIn: msg.bargeIn, voice: msg.source === "voice" });
             break;
           case "audio": {
@@ -271,6 +272,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
             const stt = cloudTr ? "cloud" as const : "local" as const;
             audit("stt", { engine: stt, ms: sttMs, bytes: wav.length });
             if (!tr.ok) {
+              send({ type: "trace", stage: "speech", status: tr.reason === "unavailable" ? "error" : "skip", detail: tr.reason ?? "rejected" });
               if (tr.reason === "unavailable") send({ type: "reply", text: "Speech recognition is unavailable. Please use text input.", speak: false });
               else if (tr.reason !== "no_speech" && tr.reason !== "empty" && tr.reason !== "hallucination") send({ type: "reply", text: "I couldn't hear that clearly. Could you repeat?", speak: true });
               send({ type: "state", state: "listening" });

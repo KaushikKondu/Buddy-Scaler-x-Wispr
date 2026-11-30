@@ -20,7 +20,7 @@ export class LocalServer {
     this.conv = new Conversation({
       resolver: () => this.resolver, market: () => this.market, broker: () => this.paper, mode: () => "PAPER",
       liveGate: async () => "Live trading isn't available in the web demo.", risk: () => this.risk,
-      killSwitch: { get: () => this.kill, set: (on) => { this.kill = on; } },
+      killSwitch: { get: () => this.kill, set: (on) => { this.kill = on; this.emit({ type: "health", health: this.health() }); } },
       claude: { ready: false, parse: async () => null },
       send: (m) => this.emit(m), refresh: () => this.refresh(), snapshot: () => this.snapshot(), audit: () => undefined,
       prefs: { get: () => this.prefs, set: (p) => { this.prefs = p; } },
@@ -33,7 +33,7 @@ export class LocalServer {
   }
 
   health(): HealthStatus {
-    return { server: "ok", whisper: "unavailable", openai: "key not set", kite: "not configured", claude: "key not set", market: "demo", mode: "PAPER", liveAllowed: false, ipGuard: "not configured", version: BUDDY_VERSION };
+    return { server: "ok", whisper: "unavailable", openai: "key not set", kite: "not configured", claude: "key not set", market: "demo", mode: "PAPER", liveAllowed: false, ipGuard: "not configured", version: BUDDY_VERSION, killSwitch: this.kill };
   }
 
   private async snapshot(): Promise<{ positions: Position[]; orders: Order[]; margins: Margins }> {
@@ -67,6 +67,7 @@ export class LocalServer {
         case "text": {
           const text = msg.text.slice(0, 500);
           this.emit({ type: "transcript", text, source: msg.source ?? "text" });
+          this.emit({ type: "trace", stage: "speech", status: "skip", detail: msg.source === "voice" ? "browser speech" : "typed" });
           await this.conv.handle(text, { bargeIn: msg.bargeIn, voice: msg.source === "voice" });
           break;
         }
@@ -95,7 +96,7 @@ export class LocalServer {
         await this.refresh();
         return { ok: true };
       }
-      case "/api/killswitch": this.kill = !!(body as { on?: boolean })?.on; return { killSwitch: this.kill };
+      case "/api/killswitch": this.kill = !!(body as { on?: boolean })?.on; this.emit({ type: "health", health: this.health() }); return { killSwitch: this.kill };
       case "/api/mode":
         if ((body as { mode?: string })?.mode === "PAPER") return { mode: "PAPER" };
         throw new Error("Live trading isn't available in the web demo. Run Buddy with Docker and your own Kite key.");

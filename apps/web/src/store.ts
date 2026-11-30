@@ -1,7 +1,12 @@
 import { create } from "zustand";
-import type { HealthStatus, Margins, Order, OrderCard, Position, RiskSettings, Timing, UiState } from "@buddy/shared";
+import type { HealthStatus, Margins, Order, OrderCard, Position, RiskSettings, Timing, TraceStage, TraceStatus, UiState } from "@buddy/shared";
 
-export interface ChatLine { id: number; who: "trader" | "buddy"; text: string; source?: "voice" | "text"; timing?: Timing }
+export type Trace = Partial<Record<TraceStage, { status: TraceStatus; detail?: string; at: number }>>;
+
+export interface ChatLine { id: number; who: "trader" | "buddy"; text: string; source?: "voice" | "text"; at: number; timing?: Timing }
+
+/** Where the dashboard grid sits on screen, so the grille background can put its dots on the grid's cell corners. */
+export interface GridGeometry { left: number; top: number; pitchX: number; pitchY: number }
 
 /** How long a silence ends what you're saying. Longer waits out mid-sentence pauses; shorter answers faster. */
 export type PausePref = "patient" | "normal" | "fast";
@@ -33,6 +38,15 @@ interface BuddyState {
   bargeInPref: "auto" | "on" | "off";
   pausePref: PausePref;
   headphones: boolean;
+  /** Pipeline stages reached by the latest command (Flow diagram). Cleared on each new transcript. */
+  trace: Trace;
+  /** When prices/P&L and health last arrived, for the freshness meters. */
+  lastDataAt: number | null;
+  lastHealthAt: number | null;
+  killSwitch: boolean;
+  /** Speaker-grille background (per-browser preference; on by default, static under reduced motion). */
+  background: boolean;
+  grid: GridGeometry | null;
   set: (p: Partial<BuddyState>) => void;
   addChat: (who: ChatLine["who"], text: string, source?: ChatLine["source"], timing?: Timing) => void;
 }
@@ -64,8 +78,14 @@ export const useBuddy = create<BuddyState>((set) => ({
   bargeInPref: load<"auto" | "on" | "off">("buddy.bargeInPref", "auto"),
   pausePref: load<PausePref>("buddy.pausePref", "normal"),
   headphones: false,
+  trace: {},
+  lastDataAt: null,
+  lastHealthAt: null,
+  killSwitch: false,
+  background: load<boolean>("buddy.grille", true),
+  grid: null,
   set: (p) => set(p),
-  addChat: (who, text, source, timing) => set((s) => ({ chat: [...s.chat.slice(-200), { id: nextId++, who, text, source, timing }] })),
+  addChat: (who, text, source, timing) => set((s) => ({ chat: [...s.chat.slice(-200), { id: nextId++, who, text, source, at: Date.now(), timing }] })),
 }));
 
 /** Whether speaking over Buddy should interrupt it right now. */

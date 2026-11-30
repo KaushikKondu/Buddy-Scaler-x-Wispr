@@ -52,7 +52,7 @@ export interface ParsedIntent {
 }
 
 /** Bumped with every change; shown in the UI and /api/health so a stale server or page is obvious. */
-export const BUDDY_VERSION = "0.7.0 · 30 Nov 2026";
+export const BUDDY_VERSION = "1.0.0 · 30 Nov 2026";
 
 /**
  * Order defaults, used whenever the trader doesn't say otherwise. Out of the box: intraday, market order,
@@ -168,6 +168,8 @@ export interface HealthStatus {
   mode: "PAPER" | "LIVE";
   liveAllowed: boolean;
   ipGuard: "not configured" | "match" | "mismatch" | "unknown";
+  /** Kill switch state, so every screen stays in sync when it is set by voice. */
+  killSwitch?: boolean;
   version?: string;
 }
 
@@ -201,7 +203,14 @@ export type ServerMessage =
   | { type: "ticks"; ticks: Record<string, number> }
   | { type: "risk"; settings: RiskSettings; dailyLossUsed: number }
   /** Working memory made visible: the order being built and what is still missing. */
-  | { type: "draft"; text: string | null };
+  | { type: "draft"; text: string | null }
+  /** One pipeline stage's outcome for the latest command (drives the Flow diagram). Display only. */
+  | { type: "trace"; stage: TraceStage; status: TraceStatus; detail?: string };
+
+/** Stages a command passes through, in order. */
+export const TRACE_STAGES = ["speech", "rules", "claude", "resolver", "risk", "broker"] as const;
+export type TraceStage = (typeof TRACE_STAGES)[number];
+export type TraceStatus = "ok" | "skip" | "ask" | "confirm" | "block" | "error";
 
 /** Messages the browser sends to the server. */
 export type ClientMessage =
