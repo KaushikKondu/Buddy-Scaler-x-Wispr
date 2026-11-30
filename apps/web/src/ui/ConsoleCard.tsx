@@ -7,7 +7,7 @@ import { fonts, shape } from "../theme/tokens";
 
 /**
  * M3 outlined card with a mono header strip, like a line on a terminal: used for the trade ticket and
- * pipeline nodes. `accent` tints the whole hairline frame (e.g. buy/sell side); never a one-sided bar.
+ * order cards. `accent` tints the whole hairline frame (e.g. buy/sell side); never a one-sided bar.
  */
 export function ConsoleCard({ header, aside, children, accent, sx }: {
   header?: ReactNode; aside?: ReactNode; children?: ReactNode;
