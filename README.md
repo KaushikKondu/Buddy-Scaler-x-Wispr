@@ -1,4 +1,4 @@
-# Buddy: a voice-first trading terminal for Zerodha
+# Buddy: a voice-first trading terminal
 
 Talk to your trading terminal in English or Hinglish: *"Nifty ka 24000 CE ke 2 lots le lo"*, *"make that 1 lot instead"*, *"mera stop loss cost pe move kar do"*, *"aaj ka P&L kitna hua?"*. Buddy understands the command, resolves the exact instrument, checks it against your risk limits with plain deterministic code, and places it with paper trading or Zerodha Kite. It replies in English.
 
