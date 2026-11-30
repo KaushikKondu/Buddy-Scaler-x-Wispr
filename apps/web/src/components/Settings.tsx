@@ -136,7 +136,7 @@ function ModeTab() {
   );
 }
 
-function DisplayTab() {
+function DisplayTab({ onClose }: { onClose: () => void }) {
   const { background, set } = useBuddy();
   const reduced = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
   return (
@@ -149,6 +149,13 @@ function DisplayTab() {
         The dots behind the panels glow green or red with today's P&amp;L and ripple when you or Buddy speak.
         {reduced ? " Your system asks for reduced motion, so the grille stays still and only changes colour." : ""}
       </Lead>
+      <Box sx={{ borderTop: "1px solid", borderColor: "divider", pt: 2, display: "flex", alignItems: "center", gap: 2, flexWrap: "wrap" }}>
+        <Box sx={{ flex: 1, minWidth: "12rem" }}>
+          <Typography variant="subtitle2">Guided tour</Typography>
+          <Lead>A two-minute walk through Buddy, including your first paper order.</Lead>
+        </Box>
+        <Button variant="tonal" onClick={() => { onClose(); set({ tourOpen: true, tourStep: 0 }); }}>Replay tour</Button>
+      </Box>
     </Box>
   );
 }
@@ -170,7 +177,7 @@ export function Settings({ open, tab, onTab, onClose }: { open: boolean; tab: Se
         {tab === "risk" && <Box sx={{ mx: -1.5 }}><RiskForm /></Box>}
         {tab === "broker" && <BrokerTab />}
         {tab === "mode" && <ModeTab />}
-        {tab === "display" && <DisplayTab />}
+        {tab === "display" && <DisplayTab onClose={onClose} />}
       </DialogContent>
     </Dialog>
   );

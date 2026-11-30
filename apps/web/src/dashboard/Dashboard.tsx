@@ -124,9 +124,9 @@ export function Dashboard({ page, onPage }: { page: string; onPage: (id: string)
     <Box sx={{ position: "relative", zIndex: 1 }}>
       <Box sx={{ display: "flex", alignItems: "center", gap: 1, mb: 1.5, borderBottom: "1px solid", borderColor: "divider" }}>
         <Tabs value={current.id} onChange={(_, v: string) => onPage(v)} sx={{ flex: 1, minWidth: 0 }}>
-          {PAGES.map((p) => <Tab key={p.id} value={p.id} label={p.label} />)}
+          {PAGES.map((p) => <Tab key={p.id} value={p.id} label={p.label} data-tour={`tab-${p.id}`} />)}
         </Tabs>
-        {!phone && <Button color="inherit" onClick={() => setAskReset(true)} sx={{ flex: "none" }}>Reset layout</Button>}
+        {!phone && <Button color="inherit" data-tour="reset-layout" onClick={() => setAskReset(true)} sx={{ flex: "none" }}>Reset layout</Button>}
       </Box>
       <div ref={gridTop} />
 
@@ -137,7 +137,7 @@ export function Dashboard({ page, onPage }: { page: string; onPage: (id: string)
         onLayoutChange={onLayoutChange} onBreakpointChange={(b) => setBp(b as keyof typeof COLS)}
       >
         {current.layout.map((l) => (
-          <div key={l.i}>
+          <div key={l.i} data-tour={`panel-${l.i}`}>
             <PanelSlot id={l.i} onAutoFit={(px) => autoFit(l.i, px)} onFitWindow={() => setFit(l.i)} onViewDetails={() => setDetails(l.i)} />
           </div>
         ))}
