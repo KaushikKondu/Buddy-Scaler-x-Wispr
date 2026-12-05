@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Instrument, OrderRequest, RiskSettings } from "@buddy/shared";
 import { evaluateRisk, roundToTick } from "@buddy/risk";
-import { PaperBroker } from "@buddy/broker";
+import { MockBroker, OrderRateLimiter, PaperBroker, rateLimited } from "@buddy/broker";
 
 const NIFTY_CE: Instrument = { exchange: "NFO", tradingsymbol: "NIFTYTESTCE", name: "NIFTY", instrumentType: "CE", expiry: "2099-01-01", strike: 24000, lotSize: 75, tickSize: 0.05, instrumentToken: 1 };
 const RELIANCE: Instrument = { exchange: "NSE", tradingsymbol: "RELIANCE", name: "RELIANCE INDUSTRIES", instrumentType: "EQ", expiry: null, strike: null, lotSize: 1, tickSize: 0.05, instrumentToken: 2 };
@@ -101,5 +101,48 @@ describe("paper broker", () => {
     const b = new PaperBroker((s) => prices[s], () => RELIANCE, 1000);
     const o = await b.placeOrder(req({ instrument: RELIANCE, quantity: 10, lots: null, product: "CNC", tag: "R" }));
     expect(o.status).toBe("REJECTED");
+  });
+});
+
+describe("order rate limit (Kite: 10 orders/second per API key)", () => {
+  /** A fake clock: sleep() advances time instantly, so the limiter runs without real waits. */
+  const fakeClock = () => {
+    let t = 1_000_000;
+    return { now: () => t, sleep: async (ms: number) => { t += Math.max(ms, 1); } };
+  };
+  const maxInAnySecond = (times: number[]) => Math.max(...times.map((t0) => times.filter((t) => t >= t0 && t - t0 < 1000).length));
+
+  it("never lets more than 8 orders out in any rolling second, and keeps their order", async () => {
+    const c = fakeClock();
+    const limiter = new OrderRateLimiter(8, 1000, c.now, c.sleep);
+    const sentAt: number[] = []; const seq: number[] = [];
+    await Promise.all(Array.from({ length: 20 }, (_, i) => limiter.acquire().then(() => { sentAt.push(c.now()); seq.push(i); })));
+    expect(sentAt).toHaveLength(20);
+    expect(maxInAnySecond(sentAt)).toBeLessThanOrEqual(8);
+    expect(seq).toEqual([...seq].sort((a, b) => a - b));
+  });
+
+  it("place, modify and cancel share one limit; reads are not limited", async () => {
+    const c = fakeClock();
+    const mock = new MockBroker("fill");
+    const b = rateLimited(mock, new OrderRateLimiter(8, 1000, c.now, c.sleep));
+    const sentAt: number[] = [];
+    const placed = await Promise.all(Array.from({ length: 6 }, (_, i) => b.placeOrder(req({ tag: `R${i}` })).then((o) => { sentAt.push(c.now()); return o; })));
+    await Promise.all(placed.slice(0, 3).map((o) => b.cancelOrder(o.id).then(() => sentAt.push(c.now()))));
+    expect(maxInAnySecond(sentAt)).toBeLessThanOrEqual(8);
+    expect(sentAt.length).toBe(9);
+    const before = c.now();
+    for (let i = 0; i < 20; i++) await b.orders();
+    expect(c.now()).toBe(before);
+    expect(b.name).toBe("MOCK");
+    expect(await b.findByTag("R0")).toBeDefined();
+  });
+
+  it("an order whose send timed out but did go through is found by its tag, not resent", async () => {
+    const mock = new MockBroker("timeout-but-placed");
+    const b = rateLimited(mock, new OrderRateLimiter());
+    await expect(b.placeOrder(req({ tag: "TBP1" }))).rejects.toThrow(/Timed out/);
+    expect(await b.findByTag("TBP1")).toMatchObject({ tag: "TBP1" });
+    expect(mock.calls).toBe(1);
   });
 });

@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { WebSocket } from "ws";
 import { BUDDY_VERSION, type ClientMessage, type HealthStatus, type Margins, type Order, type Position, type RiskSettings, type ServerMessage, type TradingPrefs } from "@buddy/shared";
 import { InstrumentResolver } from "@buddy/nlu";
-import { PaperBroker, type Broker } from "@buddy/broker";
+import { OrderRateLimiter, PaperBroker, rateLimited, type Broker } from "@buddy/broker";
 import { loadConfig, type Config } from "./config.js";
 import { SecretStore } from "./secrets.js";
 import { DemoMarket } from "./market/demo.js";
@@ -51,6 +51,8 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   let kiteBroker: KiteBroker | undefined;
   let kiteState: HealthStatus["kite"] = kiteKey() ? "login required" : "not configured";
   const paper = new PaperBroker((s) => market.ltp(s), (s) => resolver.get(s));
+  // One limiter per Kite API key, kept across re-logins: at most 8 place/modify/cancel calls in any second.
+  const kiteOrderLimiter = new OrderRateLimiter(8, 1000);
 
   const broker = (): Broker => (mode === "LIVE" && kiteBroker ? kiteBroker : paper);
 
@@ -63,7 +65,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     market.stop?.();
     market = km;
     resolver = new InstrumentResolver(km.instruments());
-    kiteBroker = new KiteBroker(kc, (s) => resolver.get(s));
+    kiteBroker = rateLimited(new KiteBroker(kc, (s) => resolver.get(s)), kiteOrderLimiter);
     km.onTick((s, p) => paper.onTick(s, p));
     km.orderUpdate = () => { gen++; void refresh().catch(() => undefined); };
     kiteState = "connected";

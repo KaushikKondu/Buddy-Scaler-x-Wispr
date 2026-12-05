@@ -61,10 +61,11 @@ Conversation state is layered. Working memory is `draft`/`ask`, kept 5 min. `las
 
 ## Safety invariants (do not break)
 
-- The LLM never decides risk or touches the broker. Claude only returns a zod-validated intent. `numbersAreGrounded` rejects any number the trader didn't say, and Claude-parsed orders always set `fromLLM` and require confirmation.
+- The LLM never decides risk or touches the broker. Claude only returns a zod-validated intent. `numbersAreGrounded` rejects any number the trader didn't say. Claude-parsed intents carry `source: "CLAUDE"` (kept through `mergeIntent`) and always wait for "confirm": orders in `prepareOrder` (exact order read back, risk re-checked on confirm), cancel/modify/square-off-all in `process()`. Rule-parsed orders inside limits stay instant.
 - `evaluateRisk` stays pure and deterministic: EXECUTE inside every limit, BLOCK otherwise, and nothing overrides a block. With no risk settings every new order is blocked; closing a position is always allowed.
 - Lots are converted only through the instrument's lot size. Never multiply a quantity silently.
 - Each order gets a unique tag (`newTag`), and the `busy` lock prevents duplicates. On timeout, reconcile with `findByTag` and do not retry blindly.
+- Live order sends (place/modify/cancel) go through one `OrderRateLimiter` (`rateLimited` in `packages/broker`): at most 8 in any rolling second, under Kite's and SEBI's 10/s. Never batch around it.
 - LIVE mode needs `ALLOW_LIVE=true`, a connected Kite session, a matching static IP (`IpGuard`), risk limits set, and the typed "GO LIVE" via `/api/mode`. It can never be enabled by voice. `liveGate` re-checks before every live order.
 - Keys are never echoed back to the browser. Fastify logger redaction covers key fields.
 

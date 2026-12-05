@@ -31,8 +31,18 @@ export interface ConversationDeps {
 }
 
 type Ask = { slot: string; question: string; options?: Array<{ label: string; value: string }> };
-// Orders inside your risk limits never wait for a "confirm". The only thing that does is loosening a risk limit.
-type Pending = { kind: "risk"; settings: RiskSettings; expires: number; say: string };
+// Rule-parsed orders inside your risk limits never wait for a "confirm". Three things do:
+// loosening a risk limit, an order the Claude fallback worked out ("order"), and a Claude-parsed
+// cancel / modify / square-off-all ("intent"), which is re-run once confirmed.
+type Pending =
+  | { kind: "risk"; settings: RiskSettings; expires: number; say: string }
+  | { kind: "order"; req: OrderRequest; summary: string; preface?: string; expires: number }
+  | { kind: "intent"; draft: ParsedIntent; expires: number };
+const DROPPED: Record<Pending["kind"], string> = {
+  risk: "Okay, your limits are unchanged.",
+  order: "Okay, I won't place that order.",
+  intent: "Okay, I won't do that.",
+};
 const OPEN_STATES = ["OPEN", "PARTIAL", "TRIGGER_PENDING"];
 const FNO_INDICES = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"];
 
@@ -59,6 +69,8 @@ export class Conversation {
   private verified = new Set<string>();
   private uncertain = new Set<number>();
   private busy = false;
+  /** True only while re-running a Claude-parsed command the trader has just confirmed. */
+  private llmConfirmed = false;
   private ctx: { symbol?: string; orderId?: string; lastAction?: string; at: number } = { at: 0 };
   private now: () => number;
   // Memory layers: (1) working memory = draft/ask; (2) last order attempt; (3) conversation turns; (4) prefs via deps.
@@ -148,7 +160,7 @@ export class Conversation {
     this.state("processing");
     const norm = normalize(text);
     if (/\b(stop trading|kill switch)\b/.test(norm.text)) {
-      this.d.killSwitch.set(true); this.reset(); this.pending = null; this.d.send({ type: "orderCard", card: null });
+      this.d.killSwitch.set(true); this.reset(); this.dropPending(); this.d.send({ type: "orderCard", card: null });
       this.reply("Kill switch is on. No new orders until you turn it off on screen. You can still square off.", "completed");
       return;
     }
@@ -173,16 +185,17 @@ export class Conversation {
       delete p.instrumentText;
     }
 
-    // 1. Waiting for "confirm" on a looser risk limit? (Orders never wait for a confirmation.)
+    // 1. Waiting for "confirm" (a looser risk limit, or something the Claude fallback parsed)?
     if (this.pending) {
-      if (now > this.pending.expires) this.pending = null;
+      if (now > this.pending.expires) this.dropPending();
       else if (p.confirm === "YES") {
         if (opts.bargeIn) { this.reply("I was still speaking. Please say confirm again.", "clarification"); return; }
         await this.confirmPending(); return;
       } else if (p.confirm === "NO" || (p.action === "CANCEL" && !p.instrumentText)) {
-        this.pending = null; this.reset();
-        this.reply("Okay, your limits are unchanged.", "completed"); return;
-      } else this.pending = null;
+        const kind = this.pending.kind;
+        this.dropPending(); this.reset();
+        this.reply(DROPPED[kind], "completed"); return;
+      } else this.dropPending();
     }
 
     // 2. A number the speech model wasn't sure about: the trader repeats it once and Buddy carries on.
@@ -407,6 +420,15 @@ export class Conversation {
   // ---------- main processing ----------
   private async process(): Promise<void> {
     const d = this.draft!;
+    // Claude-parsed cancel / modify / square-off-all: say what will happen and wait for "confirm".
+    // (Claude-parsed buys, sells, exits and stop losses are confirmed in prepareOrder, with the exact order.)
+    if (d.source === "CLAUDE" && !this.llmConfirmed && (d.action === "CANCEL" || d.action === "MODIFY" || (d.action === "EXIT" && d.allPositions))) {
+      const what = d.action === "CANCEL" ? "Cancel your open order" : d.action === "MODIFY" ? "Change your last order" : "Square off all your positions";
+      this.reset();
+      this.pending = { kind: "intent", draft: d, expires: this.now() + CONFIRM_WINDOW_MS };
+      this.reply(`${what}? Say confirm.`, "clarification");
+      return;
+    }
     switch (d.action) {
       case "QUERY": return this.answerQuery(d);
       case "CANCEL": return this.cancelFlow();
@@ -549,11 +571,19 @@ export class Conversation {
     }
     this.busy = true; this.state("executing");
     try {
-      // Sent together, in batches of 8 to stay under Kite's 10 orders per second.
-      const results: Array<{ r: OrderRequest; o: Order } | { r: OrderRequest; e: Error }> = [];
-      for (let i = 0; i < reqs.length; i += 8) {
-        results.push(...(await Promise.all(reqs.slice(i, i + 8).map((r) => b.placeOrder(r).then((o) => ({ r, o })).catch((e: Error) => ({ r, e }))))));
-      }
+      // Sent together. The live broker paces them (at most 8 a second, see OrderRateLimiter), so this never
+      // trips Kite's 10 orders/second limit. An uncertain outcome is checked in the order book, never resent.
+      const send = async (r: OrderRequest): Promise<{ r: OrderRequest; o: Order } | { r: OrderRequest; e: Error }> => {
+        try { return { r, o: await b.placeOrder(r) }; }
+        catch (e) {
+          if (e instanceof BrokerError && (e.code === "NETWORK" || e.code === "UNKNOWN")) {
+            const found = await b.findByTag(r.tag).catch(() => undefined);
+            if (found) return { r, o: found };
+          }
+          return { r, e: e as Error };
+        }
+      };
+      const results = await Promise.all(reqs.map(send));
       let sent = 0;
       for (const res of results) {
         if ("o" in res) { sent++; this.d.audit("order", res.o); if (!this.isFinal(res.o)) this.tracking.set(res.o.id, { until: this.now() + 60_000, summary: this.summarise(res.r, res.o.averagePrice || 0) }); }
@@ -779,8 +809,32 @@ export class Conversation {
       product, value: Math.round(decision.orderValue),
     };
     this.d.send({ type: "orderCard", card });
+    if (d.source === "CLAUDE" && !this.llmConfirmed) {
+      // The AI fallback understood this one, not the rules: read the exact order back and wait for "confirm".
+      this.pending = { kind: "order", req, summary, preface, expires: this.now() + CONFIRM_WINDOW_MS };
+      this.last = { draft: memory, at: this.now(), outcome: "cancelled" };
+      this.trace("risk", "confirm", "AI-parsed order");
+      this.d.audit("confirm_requested", { tag: req.tag, source: "CLAUDE" });
+      return this.reply(`${preface ? `${preface} ` : ""}${summary} Say confirm to place it.`, "clarification");
+    }
     this.last = { draft: memory, at: this.now(), outcome: "placed" };
     await this.execute(req, summary, preface);
+  }
+
+  /** Clears a waiting confirmation; an order waiting on screen is taken down too. */
+  private dropPending() {
+    if (this.pending?.kind === "order") this.d.send({ type: "orderCard", card: null });
+    this.pending = null;
+  }
+
+  /** Re-runs the risk check on the current snapshot before a confirmed order goes out (limits or prices may have moved). */
+  private async recheck(req: OrderRequest): Promise<string | null> {
+    const ltp = await this.ltpOf(req.instrument);
+    if (ltp === undefined) return `No live price for ${req.instrument.tradingsymbol} right now.`;
+    const { positions, margins } = await this.d.snapshot();
+    const decision = this.check(req, ltp, positions, margins, await this.requiredMargin(req, ltp, positions));
+    this.d.audit("risk", { req: { ...req, instrument: req.instrument.tradingsymbol }, decision, recheck: true });
+    return decision.verdict === "BLOCK" ? `I can't place this. ${decision.reasons.join(" ")}` : null;
   }
 
   private summarise(req: OrderRequest, ltp: number): string {
@@ -794,8 +848,27 @@ export class Conversation {
   private async confirmPending() {
     const pend = this.pending!;
     this.pending = null;
-    await this.d.setRisk(pend.settings);
-    this.reply("Done. Your risk limits are updated.", "completed");
+    if (this.now() > pend.expires) {
+      if (pend.kind === "order") this.d.send({ type: "orderCard", card: null });
+      this.reply("That waited too long, so I dropped it. Please say it again.", "error");
+      return;
+    }
+    if (pend.kind === "risk") {
+      await this.d.setRisk(pend.settings);
+      this.reply("Done. Your risk limits are updated.", "completed");
+      return;
+    }
+    if (pend.kind === "intent") {
+      this.draft = pend.draft;
+      this.llmConfirmed = true;
+      try { await this.process(); } finally { this.llmConfirmed = false; }
+      return;
+    }
+    const blocked = await this.recheck(pend.req);
+    if (blocked) { this.d.send({ type: "orderCard", card: null }); this.reply(blocked, "error"); return; }
+    this.d.audit("confirmed", { tag: pend.req.tag });
+    if (this.last) this.last.outcome = "placed";
+    await this.execute(pend.req, pend.summary, pend.preface);
   }
 
   /** Sends the order once (never resent), then speaks the result. The portfolio reloads in the background. */
@@ -876,12 +949,12 @@ export class Conversation {
     }
   }
 
-  /** The on-screen Confirm button (only used for loosening a risk limit). */
-  async confirmButton() { if (this.pending) await this.confirmPending(); }
-  /** Whether a risk-limit change is waiting for "confirm". */
+  /** The on-screen Confirm button (a looser risk limit, or something the Claude fallback parsed). */
+  async confirmButton() { if (this.pending && !this.busy) await this.confirmPending(); }
+  /** Whether something is waiting for "confirm". */
   get awaitingConfirm() { return this.pending !== null; }
   cancelButton() {
-    if (this.pending) { this.pending = null; this.reply("Okay, your limits are unchanged.", "completed"); }
+    if (this.pending) { const kind = this.pending.kind; this.dropPending(); this.reset(); this.reply(DROPPED[kind], "completed"); }
     else if (this.draft) { this.reset(); this.reply("Okay, dropped that order.", "completed"); }
   }
 }
