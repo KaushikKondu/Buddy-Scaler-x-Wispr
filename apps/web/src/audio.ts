@@ -2,6 +2,7 @@ import type { MicVAD } from "@ricky0123/vad-web";
 import { bargeInActive, PAUSE, useBuddy } from "./store";
 import { DEMO, send } from "./socket";
 import { attachVoice, buddyWord, detachVoice } from "./voice";
+import { isElectron, recogniserErrorAction, speechRoute } from "./voice-route";
 
 // ---------------------------------------------------------------------------
 // Voice output: pick the most natural voice available and speak numbers the way traders say them.
@@ -160,12 +161,22 @@ function demoMicOn() {
     if (barge) stopSpeaking();
     send({ type: "text", text, source: "voice", bargeIn: barge });
   };
+  let errorsInARow = 0;
   rec.onerror = (e) => {
-    if (e.error === "not-allowed" || e.error === "service-not-allowed" || e.error === "audio-capture") {
-      rec = null;
-      useBuddy.getState().set({ micOn: false, uiState: "idle", micError: "The microphone is blocked in this preview. Type commands below, or run the Docker version for full voice." });
-    }
+    errorsInARow++;
+    const action = recogniserErrorAction(e.error, errorsInARow);
+    if (action === "continue") return;
+    // Stop for good: otherwise onend restarts it and a dead service loops several times a second.
+    const dead = rec; rec = null;
+    try { dead?.abort(); } catch { /* ignore */ }
+    detachVoice(); stream?.getTracks().forEach((t) => t.stop()); stream = null;
+    useBuddy.getState().set({ micOn: false, uiState: "idle", micError: action === "stop-blocked"
+      ? "The microphone is blocked in this preview. Type commands below, or run the Docker version for full voice."
+      : "Speech recognition isn't reachable here. Type commands below, or add an OpenAI API key in Settings for voice." });
+    send({ type: "mic", on: false });
   };
+  const heard = rec.onresult;
+  rec.onresult = (e) => { errorsInARow = 0; heard?.(e); };
   rec.onend = () => { if (rec && useBuddy.getState().micOn && !recPaused) { try { rec.start(); } catch { /* already started */ } } };
   try { rec.start(); } catch { /* ignore */ }
   // The browser recogniser hides its audio, so open the mic separately just to draw the voice on the dial.
@@ -186,17 +197,13 @@ async function detectHeadphones() {
   } catch { useBuddy.getState().set({ headphones: false }); }
 }
 
-/**
- * The server has no speech-to-text when neither the local whisper container nor a cloud key is available
- * (e.g. hosted on a small free instance). Then the browser's own recogniser does it, as in the web demo.
- */
-function serverHasNoSpeech(): boolean {
-  const h = useBuddy.getState().health;
-  return !!h && h.whisper !== "ok" && h.openai !== "ready";
-}
-
 export async function micOn(): Promise<void> {
-  if (DEMO || serverHasNoSpeech()) { demoMicOn(); return; }
+  const route = speechRoute({ demo: DEMO, electron: isElectron(navigator.userAgent), health: useBuddy.getState().health });
+  if (route === "unavailable") {
+    useBuddy.getState().set({ micOn: false, uiState: "idle", micError: "Voice needs speech-to-text: add your OpenAI API key in Settings, then turn the mic on again. You can type commands meanwhile." });
+    return;
+  }
+  if (route === "browser") { demoMicOn(); return; }
   const s = useBuddy.getState();
   if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
     s.set({ micError: "Microphone needs localhost or HTTPS. Use text input instead." });

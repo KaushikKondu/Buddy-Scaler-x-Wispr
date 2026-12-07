@@ -52,7 +52,7 @@ export interface ParsedIntent {
 }
 
 /** Bumped with every change; shown in the UI and /api/health so a stale server or page is obvious. */
-export const BUDDY_VERSION = "1.1.1 · 5 Dec 2026";
+export const BUDDY_VERSION = "1.1.2 · 8 Dec 2026";
 
 /**
  * Order defaults, used whenever the trader doesn't say otherwise. Out of the box: intraday, market order,
