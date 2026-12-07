@@ -1,0 +1,262 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { eq } from "drizzle-orm";
+import { brokerConnections } from "@buddy/db";
+import { keyRingFrom, newMasterKey, open, seal } from "@buddy/crypto";
+import { buildAccountsApp, type AccountsApp } from "../apps/accounts/src/app.js";
+import { loadAccountsConfig } from "../apps/accounts/src/config.js";
+
+let dir: string;
+let ctx: AccountsApp;
+const BASE = "http://localhost:4000";
+
+async function start(rateLimit = false) {
+  dir = mkdtempSync(join(tmpdir(), "buddy-accounts-"));
+  ctx = await buildAccountsApp({ config: loadAccountsConfig({ BUDDY_DATA_DIR: dir, ACCOUNTS_PUBLIC_URL: BASE } as NodeJS.ProcessEnv), inMemoryDb: true, rateLimit, logger: false });
+}
+beforeEach(async () => { await start(); });
+afterEach(async () => { await ctx.app.close(); rmSync(dir, { recursive: true, force: true }); });
+
+const json = (r: { body: string }) => (r.body ? JSON.parse(r.body) : null);
+const auth = (token: string) => ({ authorization: `Bearer ${token}` });
+const lastEmailUrl = () => ctx.mailer.outbox.at(-1)!.text.match(/https?:\/\/\S+/)![0];
+
+async function signUp(username: string, email = `${username}@example.com`, password = "correct horse battery") {
+  const r = await ctx.app.inject({ method: "POST", url: "/api/auth/sign-up/email", payload: { email, password, name: username, username } });
+  return { status: r.statusCode, body: json(r), token: (r.headers["set-auth-token"] as string) ?? json(r)?.token };
+}
+async function verify() {
+  const u = new URL(lastEmailUrl());
+  return ctx.app.inject({ method: "GET", url: u.pathname + u.search });
+}
+async function verifiedUser(username: string) {
+  const s = await signUp(username);
+  await verify();
+  const login = await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login: username, password: "correct horse battery" } });
+  return json(login).token as string;
+}
+
+describe("starts with nothing configured", () => {
+  it("embedded database, emails printed to the log, Google hidden", async () => {
+    const h = json(await ctx.app.inject({ url: "/api/health" }));
+    expect(h).toMatchObject({ server: "ok", database: "embedded", google: "key not set" });
+    expect(h.email).toMatch(/printed to log/);
+    expect((await ctx.app.inject({ url: "/desktop/google" })).statusCode).toBe(404);
+  });
+  it("generates its secrets once and reuses them", () => {
+    const a = loadAccountsConfig({ BUDDY_DATA_DIR: dir } as NodeJS.ProcessEnv);
+    const b = loadAccountsConfig({ BUDDY_DATA_DIR: dir } as NodeJS.ProcessEnv);
+    expect(a.masterKey).toBe(b.masterKey);
+    expect(a.authSecret).toBe(b.authSecret);
+  });
+});
+
+describe("Google sign-in for the desktop app", () => {
+  it("with keys set, opens Google's consent page with PKCE and Buddy's callback", async () => {
+    await ctx.app.close();
+    rmSync(dir, { recursive: true, force: true });
+    dir = mkdtempSync(join(tmpdir(), "buddy-accounts-"));
+    ctx = await buildAccountsApp({ config: loadAccountsConfig({ BUDDY_DATA_DIR: dir, ACCOUNTS_PUBLIC_URL: BASE, GOOGLE_CLIENT_ID: "test-client.apps.googleusercontent.com", GOOGLE_CLIENT_SECRET: "test-secret" } as NodeJS.ProcessEnv), inMemoryDb: true, rateLimit: false, logger: false });
+    expect(json(await ctx.app.inject({ url: "/api/health" })).google).toBe("ready");
+    const r = await ctx.app.inject({ url: "/desktop/google" });
+    expect(r.statusCode).toBe(302);
+    const to = new URL(r.headers.location as string);
+    expect(to.hostname).toBe("accounts.google.com");
+    expect(to.searchParams.get("redirect_uri")).toBe(`${BASE}/api/auth/callback/google`);
+    expect(to.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(to.searchParams.get("scope")).toContain("email");
+    expect(r.headers["set-cookie"]).toBeTruthy(); // state cookie for the callback
+  });
+  it("hands a finished sign-in back to the app as a one-time token", async () => {
+    const t = await verifiedUser("karthik");
+    const r = await ctx.app.inject({ url: "/desktop/google/done", headers: auth(t) });
+    const ott = r.body.match(/buddy:\/\/auth\?ott=([^&"]+)/)![1]!;
+    const v = await ctx.app.inject({ method: "POST", url: "/api/auth/one-time-token/verify", payload: { token: decodeURIComponent(ott) } });
+    expect(v.statusCode).toBe(200);
+    expect(json(v).user.username).toBe("karthik");
+    expect((await ctx.app.inject({ method: "POST", url: "/api/auth/one-time-token/verify", payload: { token: decodeURIComponent(ott) } })).statusCode).not.toBe(200); // single use
+  });
+});
+
+describe("sign up, verify, log in", () => {
+  it("signs up with username, email and password and sends a verification email", async () => {
+    const s = await signUp("karthik");
+    expect(s.status).toBe(200);
+    expect(s.token).toBeTruthy();
+    expect(ctx.mailer.outbox.at(-1)).toMatchObject({ to: "karthik@example.com", subject: /Verify your email/ });
+    const me = json(await ctx.app.inject({ url: "/api/me", headers: auth(s.token) }));
+    expect(me).toMatchObject({ username: "karthik", email: "karthik@example.com", emailVerified: false });
+  });
+  it("rejects bad usernames, short passwords and duplicate emails", async () => {
+    expect((await signUp("Bad Name!")).status).toBe(400);
+    expect((await ctx.app.inject({ method: "POST", url: "/api/auth/sign-up/email", payload: { email: "x@example.com", password: "short", name: "x", username: "xyz" } })).statusCode).toBe(400);
+    await signUp("first", "same@example.com");
+    expect((await signUp("second", "same@example.com")).status).not.toBe(200);
+  });
+  it("the email link verifies the address and lands on the 'Email verified' page", async () => {
+    const s = await signUp("karthik");
+    const r = await verify();
+    expect([200, 302]).toContain(r.statusCode);
+    expect(r.headers.location ?? "").toMatch(/\/verified/);
+    expect(json(await ctx.app.inject({ url: "/api/me", headers: auth(s.token) })).emailVerified).toBe(true);
+    expect((await ctx.app.inject({ url: "/verified" })).body).toMatch(/Email verified/);
+  });
+  it("logs in with username or email; a wrong password gets one generic message", async () => {
+    await signUp("karthik");
+    for (const login of ["karthik", "KARTHIK", "karthik@example.com"]) {
+      const r = await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login, password: "correct horse battery" } });
+      expect(r.statusCode).toBe(200);
+      expect(json(r).token).toBeTruthy();
+    }
+    const bad = await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login: "karthik", password: "nope nope nope" } });
+    expect(bad.statusCode).toBe(401);
+    expect(json(bad).message).toBe("Wrong username, email or password.");
+    const nobody = await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login: "ghost@example.com", password: "nope nope nope" } });
+    expect(json(nobody).message).toBe("Wrong username, email or password.");
+  });
+  it("log out ends the session", async () => {
+    const token = await verifiedUser("karthik");
+    expect((await ctx.app.inject({ method: "POST", url: "/api/auth/sign-out", headers: auth(token) })).statusCode).toBe(200);
+    expect((await ctx.app.inject({ url: "/api/me", headers: auth(token) })).statusCode).toBe(401);
+  });
+  it("stores passwords as Argon2id hashes", async () => {
+    await signUp("karthik");
+    const rows = await ctx.db.query.account.findMany();
+    expect(rows[0]!.password).toMatch(/^\$argon2id\$/);
+  });
+});
+
+describe("forgot and reset password", () => {
+  it("emails a 1-hour link; the new password works and old sessions end", async () => {
+    const old = await verifiedUser("karthik");
+    const r = await ctx.app.inject({ method: "POST", url: "/api/auth/request-password-reset", payload: { email: "karthik@example.com", redirectTo: `${BASE}/reset-password` } });
+    expect(r.statusCode).toBe(200);
+    expect(ctx.mailer.outbox.at(-1)!.subject).toMatch(/Reset your Buddy password/);
+    const link = new URL(lastEmailUrl());
+    const land = await ctx.app.inject({ url: link.pathname + link.search });
+    const token = new URL(land.headers.location as string, BASE).searchParams.get("token")!;
+    expect((await ctx.app.inject({ url: `/reset-password?token=${token}` })).body).toMatch(/Set a new password/);
+    const reset = await ctx.app.inject({ method: "POST", url: "/api/auth/reset-password", payload: { newPassword: "a brand new password", token } });
+    expect(reset.statusCode).toBe(200);
+    expect((await ctx.app.inject({ url: "/api/me", headers: auth(old) })).statusCode).toBe(401);
+    const login = await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login: "karthik", password: "a brand new password" } });
+    expect(login.statusCode).toBe(200);
+  });
+  it("doesn't reveal whether an email has an account", async () => {
+    const r = await ctx.app.inject({ method: "POST", url: "/api/auth/request-password-reset", payload: { email: "nobody@example.com", redirectTo: `${BASE}/reset-password` } });
+    expect(r.statusCode).toBe(200);
+  });
+});
+
+describe("per-user data", () => {
+  const risk = { maxOrderValue: 500000, maxQuantity: 5000, maxLots: 10, maxLossPerTrade: 10000, dailyLossLimit: 25000, maxOpenPositions: 10, maxMarginUtilisation: 0.8, restrictedSymbols: [], allowShorting: false };
+  it("needs a login for every /api/me route", async () => {
+    for (const url of ["/api/me", "/api/me/settings", "/api/me/paper", "/api/me/brokers", "/api/me/audit"]) {
+      expect((await ctx.app.inject({ url })).statusCode).toBe(401);
+    }
+  });
+  it("saves settings: risk limits, order defaults, kill switch", async () => {
+    const t = await verifiedUser("karthik");
+    const put = await ctx.app.inject({ method: "PUT", url: "/api/me/settings", headers: auth(t), payload: { risk, prefs: { product: "CARRY" } } });
+    expect(put.statusCode).toBe(200);
+    expect(json(await ctx.app.inject({ url: "/api/me/settings", headers: auth(t) }))).toEqual({ risk, prefs: { product: "CARRY" }, killSwitch: false });
+    expect((await ctx.app.inject({ method: "PUT", url: "/api/me/settings", headers: auth(t), payload: { risk: { ...risk, maxMarginUtilisation: 3 } } })).statusCode).toBe(400);
+  });
+  it("saves the paper book and resets it on request", async () => {
+    const t = await verifiedUser("karthik");
+    const order = { tag: "B1", symbol: "NIFTY26DEC0124000CE", exchange: "NFO", side: "BUY", quantity: 75, orderType: "MARKET", product: "MIS", price: null, triggerPrice: null, status: "COMPLETE", filledQuantity: 75, averagePrice: 120.5 };
+    const pos = { symbol: "NIFTY26DEC0124000CE", exchange: "NFO", product: "MIS", quantity: 75, averagePrice: 120.5, realised: 0 };
+    expect((await ctx.app.inject({ method: "PUT", url: "/api/me/paper", headers: auth(t), payload: { orders: [order], positions: [pos] } })).statusCode).toBe(200);
+    const book = json(await ctx.app.inject({ url: "/api/me/paper", headers: auth(t) }));
+    expect(book.orders[0]).toMatchObject({ tag: "B1", averagePrice: 120.5 });
+    expect(book.positions[0]).toMatchObject({ quantity: 75 });
+    expect((await ctx.app.inject({ method: "DELETE", url: "/api/me/paper", headers: auth(t) })).statusCode).toBe(200);
+    expect(json(await ctx.app.inject({ url: "/api/me/paper", headers: auth(t) }))).toEqual({ orders: [], positions: [] });
+  });
+  it("two users never see each other's settings, paper trades, brokers or audit log", async () => {
+    const a = await verifiedUser("alice");
+    const b = await verifiedUser("bob");
+    await ctx.app.inject({ method: "PUT", url: "/api/me/settings", headers: auth(a), payload: { risk } });
+    const conn = json(await ctx.app.inject({ method: "PUT", url: "/api/me/brokers/kite", headers: auth(a), payload: { apiKey: "alicekey1234", apiSecret: "alice-secret-value" } }));
+    await ctx.app.inject({ method: "POST", url: "/api/me/audit", headers: auth(a), payload: { events: [{ event: "order", data: { symbol: "NIFTY" } }] } });
+    expect(json(await ctx.app.inject({ url: "/api/me/settings", headers: auth(b) })).risk).toBeNull();
+    expect(json(await ctx.app.inject({ url: "/api/me/brokers", headers: auth(b) }))).toEqual([]);
+    expect(json(await ctx.app.inject({ url: "/api/me/audit", headers: auth(b) }))).toEqual([]);
+    expect((await ctx.app.inject({ url: `/api/me/brokers/${conn.id}/credentials`, headers: auth(b) })).statusCode).toBe(404);
+    expect((await ctx.app.inject({ method: "DELETE", url: `/api/me/brokers/${conn.id}`, headers: auth(b) })).statusCode).toBe(404);
+    expect((await ctx.app.inject({ url: `/api/me/brokers/${conn.id}/credentials`, headers: auth(a) })).statusCode).toBe(200);
+  });
+  it("deleting the account removes everything that belonged to it", async () => {
+    const t = await verifiedUser("karthik");
+    await ctx.app.inject({ method: "PUT", url: "/api/me/brokers/kite", headers: auth(t), payload: { apiKey: "key12345678", apiSecret: "secret-value" } });
+    expect((await ctx.app.inject({ method: "DELETE", url: "/api/me", headers: auth(t), payload: { confirm: "nope" } })).statusCode).toBe(400);
+    expect((await ctx.app.inject({ method: "DELETE", url: "/api/me", headers: auth(t), payload: { confirm: "DELETE" } })).statusCode).toBe(200);
+    expect(await ctx.db.select().from(brokerConnections)).toHaveLength(0);
+    expect((await ctx.app.inject({ url: "/api/me", headers: auth(t) })).statusCode).toBe(401);
+  });
+});
+
+describe("broker connections (generic, Kite first)", () => {
+  it("lists supported brokers with the fields each needs", async () => {
+    const list = json(await ctx.app.inject({ url: "/api/brokers" }));
+    expect(list[0]).toMatchObject({ id: "kite", name: "Zerodha Kite", authType: "oauth-redirect" });
+    expect(list[0].fields.find((f: { key: string }) => f.key === "apiSecret").secret).toBe(true);
+  });
+  it("needs a verified email to save broker credentials", async () => {
+    const s = await signUp("karthik");
+    const r = await ctx.app.inject({ method: "PUT", url: "/api/me/brokers/kite", headers: auth(s.token), payload: { apiKey: "k", apiSecret: "s" } });
+    expect(r.statusCode).toBe(403);
+    expect(json(r).error).toBe("verify_email");
+  });
+  it("encrypts the secret, never returns it in lists, and gives it only to the owner's app", async () => {
+    const t = await verifiedUser("karthik");
+    const saved = json(await ctx.app.inject({ method: "PUT", url: "/api/me/brokers/kite", headers: auth(t), payload: { apiKey: "abcd1234wxyz", apiSecret: "TOP-SECRET-VALUE", staticIps: "203.0.113.10" } }));
+    expect(saved).toMatchObject({ broker: "kite", apiKey: "abcd…wxyz", staticIps: ["203.0.113.10"], hasSecret: true, status: "credentials_saved" });
+    const listed = (await ctx.app.inject({ url: "/api/me/brokers", headers: auth(t) })).body;
+    expect(listed).not.toContain("TOP-SECRET-VALUE");
+    expect(listed).not.toContain("abcd1234wxyz");
+    const [row] = await ctx.db.select().from(brokerConnections).where(eq(brokerConnections.id, saved.id));
+    expect(row!.secretCiphertext).not.toContain("TOP-SECRET-VALUE");
+    const creds = json(await ctx.app.inject({ url: `/api/me/brokers/${saved.id}/credentials`, headers: auth(t) }));
+    expect(creds).toMatchObject({ apiKey: "abcd1234wxyz", apiSecret: "TOP-SECRET-VALUE", staticIps: ["203.0.113.10"] });
+    // updating only the key keeps the stored secret
+    await ctx.app.inject({ method: "PUT", url: "/api/me/brokers/kite", headers: auth(t), payload: { apiKey: "newkey123456" } });
+    expect(json(await ctx.app.inject({ url: `/api/me/brokers/${saved.id}/credentials`, headers: auth(t) })).apiSecret).toBe("TOP-SECRET-VALUE");
+  });
+  it("records the daily Kite session state reported by the app", async () => {
+    const t = await verifiedUser("karthik");
+    const saved = json(await ctx.app.inject({ method: "PUT", url: "/api/me/brokers/kite", headers: auth(t), payload: { apiKey: "abcd1234wxyz", apiSecret: "s3cret-value" } }));
+    const r = json(await ctx.app.inject({ method: "POST", url: `/api/me/brokers/${saved.id}/status`, headers: auth(t), payload: { status: "connected", sessionExpiresAt: "2026-12-09T00:30:00.000Z" } }));
+    expect(r).toMatchObject({ status: "connected" });
+    expect(json(await ctx.app.inject({ method: "PUT", url: "/api/me/brokers/kite", headers: auth(t), payload: { staticIps: "not-an-ip" } })).message).toMatch(/IPv4/);
+  });
+});
+
+describe("security", () => {
+  it("refuses changes from other websites", async () => {
+    const t = await verifiedUser("karthik");
+    const r = await ctx.app.inject({ method: "PUT", url: "/api/me/settings", headers: { ...auth(t), origin: "https://evil.example" }, payload: { prefs: {} } });
+    expect(r.statusCode).toBe(403);
+  });
+  it("rate-limits repeated wrong passwords", async () => {
+    await ctx.app.close();
+    rmSync(dir, { recursive: true, force: true });
+    await start(true);
+    await signUp("karthik");
+    const codes: number[] = [];
+    for (let i = 0; i < 7; i++) codes.push((await ctx.app.inject({ method: "POST", url: "/api/login", remoteAddress: "198.51.100.7", payload: { login: "karthik", password: "wrong password!" } })).statusCode);
+    expect(codes).toContain(429);
+  });
+  it("encryption is bound to its user and connection, and survives key rotation", () => {
+    const k1 = newMasterKey();
+    const ring1 = keyRingFrom(k1);
+    const sealed = seal(ring1, "secret", "buddy:broker:alice:c1");
+    expect(open(ring1, sealed, "buddy:broker:alice:c1")).toBe("secret");
+    expect(() => open(ring1, sealed, "buddy:broker:bob:c1")).toThrow();
+    const ring2 = keyRingFrom(`1:${k1},2:${newMasterKey()}`);
+    expect(ring2.current).toBe(2);
+    expect(open(ring2, sealed, "buddy:broker:alice:c1")).toBe("secret");
+  });
+});

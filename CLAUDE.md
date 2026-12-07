@@ -35,6 +35,9 @@ packages/shared  Types shared by all (ParsedIntent, OrderRequest, ServerMessage/
 packages/nlu     normalize (Hinglish lexicon, Devanagari→Latin, spoken numbers) → grammar.parseCommand → ParsedIntent; InstrumentResolver (fuse.js over instrument master); mergeIntent
 packages/risk    evaluateRisk(): pure, deterministic EXECUTE / BLOCK; DEMO_RISK
 packages/broker  Broker interface + PaperBroker + MockBroker (KiteBroker lives in apps/server/src/kite)
+apps/accounts    Accounts backend: Fastify + Better Auth (email/password, username, verification, reset, Google, bearer tokens), /api/me/* per-user routes
+packages/db      Drizzle schema + SQL migrations (packages/db/migrations, `pnpm --filter @buddy/db generate`); Postgres via DATABASE_URL, else embedded PGlite
+packages/crypto  AES-256-GCM seal/open for broker secrets, bound to user + connection; key ring for rotation
 ```
 
 Workspace packages are consumed **as TypeScript source**: `main` points at `src/index.ts`, and each consumer aliases `@buddy/*` to the source (in `vitest.config.ts`, `apps/web/vite.config.ts` and the esbuild `--alias` flags in `apps/server/package.json`). If you add a package, add it to all three.

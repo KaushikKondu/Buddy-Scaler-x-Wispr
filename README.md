@@ -95,6 +95,32 @@ On a Mac you can run whisper.cpp natively with Metal for much faster speech-to-t
 
 Layout: `apps/server` (Fastify, conversation engine, Kite, speech), `apps/web` (React dashboard), `packages/nlu` (normalizer, grammar, resolver), `packages/risk`, `packages/broker` (paper, mock), `docker/whisper`.
 
+## Accounts backend (`apps/accounts`)
+
+Sign up with username, email and password, email verification, login by username or email, forgot/reset password, Google sign-in for the desktop app, and per-user settings, paper trades, broker connections and audit log. Broker secrets are encrypted (AES-256-GCM).
+
+```bash
+pnpm dev:accounts                # http://localhost:4000, no setup needed
+curl localhost:4000/api/health   # database, email and Google status
+```
+
+With nothing configured it uses an embedded Postgres (PGlite) in `BUDDY_DATA_DIR/db`, prints emails to its log, hides Google sign-in, and generates `AUTH_SECRET` and `BUDDY_MASTER_KEY` into the data folder. For real hosting set `DATABASE_URL` (e.g. Neon), `AUTH_SECRET`, `BUDDY_MASTER_KEY`, `ACCOUNTS_PUBLIC_URL`, the `SMTP_*` settings (Gmail works with an app password) and, for Google, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. See `.env.example`.
+
+| Route | What it does |
+| --- | --- |
+| `POST /api/auth/sign-up/email` | `{email, password, name, username}`; sends the verification email |
+| `POST /api/login` | `{login, password}`; login is a username or an email; returns a bearer token |
+| `POST /api/auth/request-password-reset`, `POST /api/auth/reset-password` | Forgot and reset password |
+| `GET /desktop/google` | Google sign-in in the system browser, handed back to the app as `buddy://auth?ott=…` |
+| `GET/PUT /api/me/settings` | Risk limits, order defaults, kill switch |
+| `GET/PUT/DELETE /api/me/paper` | Paper orders and positions; DELETE resets the paper account |
+| `GET /api/brokers`, `GET /api/me/brokers`, `PUT /api/me/brokers/:broker` | Supported brokers and the user's connections (secrets encrypted, never listed) |
+| `GET /api/me/brokers/:id/credentials` | Decrypted credentials, only for the owner's signed-in app |
+| `POST/GET /api/me/audit` | Order and settings history reported by the app |
+| `DELETE /api/me` | Deletes the account and everything in it |
+
+The desktop app authenticates with `Authorization: Bearer <token>`. Trading-related routes need a verified email.
+
 ## Compliance
 
 Built as a personal tool for a "tech-savvy" retail investor (NSE notice, Nov 2026) using their own Kite API key, their own static IP and their own machine. Buddy gives no advice and never creates orders on its own; every order comes from the trader's words.

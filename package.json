@@ -5,16 +5,21 @@
   "description": "Buddy - a voice-first trading terminal for Zerodha (hackathon build)",
   "license": "MIT",
   "packageManager": "pnpm@10.28.0",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "dev": "pnpm -r --parallel --filter ./apps/server --filter ./apps/web dev",
     "desktop": "node apps/desktop/scripts/dev.mjs",
     "build": "pnpm --filter @buddy/web build && pnpm --filter @buddy/server build",
     "start": "node apps/server/dist/index.js",
     "test": "vitest run",
-    "typecheck": "pnpm -r typecheck"
+    "typecheck": "pnpm -r typecheck",
+    "dev:accounts": "pnpm --filter @buddy/accounts dev",
+    "build:accounts": "pnpm --filter @buddy/accounts build"
   },
   "devDependencies": {
+    "drizzle-orm": "^0.45.4",
     "typescript": "^5.6.0",
     "vitest": "^2.1.0"
   }
