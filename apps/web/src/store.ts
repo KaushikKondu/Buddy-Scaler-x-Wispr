@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { HealthStatus, Margins, Order, OrderCard, Position, RiskSettings, Timing, TraceStage, TraceStatus, UiState } from "@buddy/shared";
+import type { AccountState, HealthStatus, Margins, Order, OrderCard, Position, RiskSettings, Timing, TraceStage, TraceStatus, UiState } from "@buddy/shared";
 
 export type Trace = Partial<Record<TraceStage, { status: TraceStatus; detail?: string; at: number }>>;
 
@@ -27,6 +27,8 @@ interface BuddyState {
   orders: Order[];
   pnl: { realised: number; unrealised: number; total: number; margins: Margins };
   health: HealthStatus | null;
+  /** The signed-in Buddy account; "disabled" when this Buddy has no accounts service (single local user). */
+  account: AccountState | null;
   risk: RiskSettings | null;
   riskConfigured: boolean;
   dailyLossUsed: number;
@@ -72,6 +74,7 @@ export const useBuddy = create<BuddyState>((set) => ({
   orders: [],
   pnl: { realised: 0, unrealised: 0, total: 0, margins: { available: 0, used: 0 } },
   health: null,
+  account: null,
   risk: null,
   riskConfigured: false,
   dailyLossUsed: 0,

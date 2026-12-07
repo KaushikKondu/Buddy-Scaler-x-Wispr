@@ -75,6 +75,9 @@ importers:
       '@buddy/broker':
         specifier: workspace:*
         version: link:../../packages/broker
+      '@buddy/brokers':
+        specifier: workspace:*
+        version: link:../../packages/brokers
       '@buddy/nlu':
         specifier: workspace:*
         version: link:../../packages/nlu
@@ -111,6 +114,9 @@ importers:
       '@buddy/broker':
         specifier: workspace:*
         version: link:../../packages/broker
+      '@buddy/brokers':
+        specifier: workspace:*
+        version: link:../../packages/brokers
       '@buddy/nlu':
         specifier: workspace:*
         version: link:../../packages/nlu
@@ -230,6 +236,18 @@ importers:
       '@buddy/shared':
         specifier: workspace:*
         version: link:../shared
+
+  packages/brokers:
+    dependencies:
+      '@buddy/broker':
+        specifier: workspace:*
+        version: link:../broker
+      '@buddy/shared':
+        specifier: workspace:*
+        version: link:../shared
+      kiteconnect:
+        specifier: ^5.0.0
+        version: 5.3.0
 
   packages/crypto: {}
 

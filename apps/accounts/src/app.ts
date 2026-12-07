@@ -16,7 +16,7 @@ type SessionUser = { id: string; email: string; emailVerified: boolean; username
 
 export async function buildAccountsApp(opts: AccountsAppOptions = {}): Promise<AccountsApp> {
   const cfg = opts.config ?? loadAccountsConfig();
-  const app = Fastify({ logger: opts.logger === false ? false : { level: process.env.LOG_LEVEL ?? "info", redact: ["req.headers.authorization", "req.headers.cookie"] } });
+  const app = Fastify({ trustProxy: true, logger: opts.logger === false ? false : { level: process.env.LOG_LEVEL ?? "info", redact: ["req.headers.authorization", "req.headers.cookie"] } });
   const url = opts.databaseUrl ?? cfg.DATABASE_URL;
   const { db, kind, close } = await openDb(url ? { url } : { dataDir: opts.inMemoryDb ? undefined : `${cfg.BUDDY_DATA_DIR}/db` });
   const mailer = createMailer(cfg, (m) => app.log.warn(m));
@@ -33,7 +33,13 @@ export async function buildAccountsApp(opts: AccountsAppOptions = {}): Promise<A
   };
   /** Runs a request through Better Auth and returns its answer. */
   async function authFetch(req: FastifyRequest, path: string, body: unknown, method: string): Promise<Response> {
-    const init: RequestInit = { method, headers: headersOf(req) };
+    const headers = headersOf(req);
+    // Non-browser clients (the desktop app's local server) send no Origin; browsers from other sites were already
+    // refused by the origin hook, so a missing Origin is this service's own client.
+    if (!headers.has("origin")) headers.set("origin", new URL(cfg.ACCOUNTS_PUBLIC_URL).origin);
+    // Rate limits are per client IP (behind Render's proxy, from X-Forwarded-For via trustProxy).
+    headers.set("x-buddy-client-ip", req.ip);
+    const init: RequestInit = { method, headers };
     if (method !== "GET" && method !== "HEAD" && body !== undefined) {
       init.body = typeof body === "string" ? body : JSON.stringify(body);
       (init.headers as Headers).set("content-type", "application/json");

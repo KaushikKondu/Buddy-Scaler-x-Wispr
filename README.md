@@ -16,14 +16,39 @@ docker compose up --build        # or: bash start-buddy.sh
 - Open it on **localhost** so the browser allows the microphone. On any other host the mic is disabled and text input still works.
 - The first build downloads a ~190 MB multilingual Whisper model for speech-to-text.
 - Click **Use demo limits** (or set your own in Settings → Risk limits). Orders are blocked until risk limits exist.
+- The web version is a single local user. Accounts are for the desktop app.
+
+## Desktop app (Electron)
+
+```bash
+pnpm install
+pnpm --filter @buddy/desktop whisper   # once: local speech-to-text (whisper.cpp) into apps/desktop/vendor
+pnpm desktop                           # run the app
+pnpm --filter @buddy/desktop dist      # Buddy.dmg into apps/desktop/release
+```
+
+- **Accounts:** give the app the accounts backend's address once: at build time (`BUDDY_ACCOUNTS_URL=https://… pnpm --filter @buddy/desktop dist`), in `~/Library/Application Support/Buddy/config.json` as `{"accountsUrl": "https://…"}`, or with `BUDDY_ACCOUNTS_URL` when starting it. Buddy then opens on a log-in / sign-up screen, and each user's settings, paper trades and broker logins are kept in their account; the session token is kept in the macOS Keychain. Without an address, Buddy is a single local user and keeps everything on the Mac.
+- **Google sign-in** opens in your browser and comes back to the app through a `buddy://` link.
+- **Kite redirect URL** to register in the Kite developer console: `http://127.0.0.1:47321/api/kite/callback`.
+- Live orders go from your Mac, so they leave from your own registered static IP.
 
 ## Host it free (Render)
 
+`render.yaml` deploys two services: **buddy**, the web version as a public paper-trading demo, and **buddy-accounts**, the accounts backend the desktop app signs in to.
+
+### Web demo
+
 1. Sign in at [render.com](https://render.com) with GitHub (no card needed for the free plan).
-2. **New → Blueprint**, pick this repository. Render reads `render.yaml` and builds the Dockerfile.
+2. **New → Blueprint**, pick this repository. Render reads `render.yaml`.
 3. Leave `OPENAI_API_KEY` empty (or add one for faster voice) and click **Apply**. You get a public `https://buddy-….onrender.com` link.
 
-The hosted copy is paper trading on demo prices: live orders can only come from your own machine and static IP. The free plan is too small for the local Whisper model, so the mic uses the browser's speech recognition (Chrome or Edge). Free services sleep after 15 minutes without visits and take about a minute to wake. Settings reset when it sleeps. Buddy has no login, so anyone with the link can use it: don't add your Kite keys to a public copy.
+The hosted copy is paper trading on demo prices: live orders can only come from your own machine and static IP. The free plan is too small for the local Whisper model, so the mic uses the browser's speech recognition (Chrome or Edge). Free services sleep after 15 minutes without visits and take about a minute to wake. Settings reset when it sleeps. The web demo has no login, so anyone with the link can use it: don't add your Kite keys to a public copy.
+
+### Accounts backend
+
+1. Create a free Postgres at [neon.tech](https://neon.tech) and copy its connection string.
+2. In the same Blueprint, fill in `DATABASE_URL`, `BUDDY_MASTER_KEY` (`openssl rand -base64 32`, keep a copy), and the Gmail settings (`SMTP_USER`, `SMTP_PASSWORD` = a Gmail app password, `EMAIL_FROM`). Google sign-in is optional (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`; redirect URI `https://<accounts address>/api/auth/callback/google`).
+3. Use the service's `https://buddy-accounts-….onrender.com` address as the desktop app's accounts URL.
 
 ## What works without keys
 
@@ -59,7 +84,7 @@ Copy `.env.example` to `.env` to add keys, or paste them in **Settings → Broke
 ## How it works
 
 ```
-Browser (localhost:3000)                 buddy container (port 3000)                    whisper container
+Buddy window (Electron)                  Buddy server inside the app (127.0.0.1:47321)   whisper.cpp (Metal) in the app
 mic toggle → Silero VAD → WAV ──WS──▶  speech → OpenAI Whisper API (if key) or ─────▶  whisper.cpp server
                                         rules parser (Hinglish lexicon, numbers)        (multilingual model)
                                         → Claude fallback (only if key set, JSON only)
@@ -88,12 +113,12 @@ Safety rules built into the code:
 pnpm install
 pnpm test          # 99 unit + end-to-end tests (mock/paper broker, no real money)
 pnpm build
-pnpm start         # http://localhost:3000 (speech needs a whisper server at WHISPER_URL)
+pnpm start         # the Buddy server alone on http://localhost:3000 (speech needs a whisper server at WHISPER_URL)
 ```
 
 On a Mac you can run whisper.cpp natively with Metal for much faster speech-to-text and point `WHISPER_URL` at it.
 
-Layout: `apps/server` (Fastify, conversation engine, Kite, speech), `apps/web` (React dashboard), `packages/nlu` (normalizer, grammar, resolver), `packages/risk`, `packages/broker` (paper, mock), `docker/whisper`.
+Layout: `apps/server` (Fastify, conversation engine, Kite, speech), `apps/web` (React dashboard), `packages/nlu` (normalizer, grammar, resolver), `packages/risk`, `packages/broker` (paper, mock, market types), `packages/brokers` (broker adapters: Kite), `apps/desktop` (Electron), `apps/accounts` (accounts backend), `packages/db`, `packages/crypto`.
 
 ## Accounts backend (`apps/accounts`)
 

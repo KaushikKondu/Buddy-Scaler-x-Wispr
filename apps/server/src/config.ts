@@ -17,6 +17,10 @@ const schema = z.object({
   OPENAI_STT_MODEL: z.string().default("whisper-1"),
   BUDDY_DATA_DIR: z.string().default("./data"),
   WEB_DIST: z.string().optional(),
+  /** The accounts backend (apps/accounts). When set, Buddy asks the user to log in and keeps their data there. */
+  ACCOUNTS_URL: z.string().optional(),
+  /** Extra browser origins allowed to call this server (comma-separated), e.g. the Vite dev server. */
+  ALLOWED_ORIGINS: z.string().optional(),
 });
 
 const PLACEHOLDER = /^(your_|placeholder|changeme|claude-haiku-model-id$)/i;

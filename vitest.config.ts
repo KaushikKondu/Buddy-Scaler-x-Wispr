@@ -10,6 +10,7 @@ export default defineConfig({
       "@buddy/nlu": p("./packages/nlu/src/index.ts"),
       "@buddy/risk": p("./packages/risk/src/index.ts"),
       "@buddy/broker": p("./packages/broker/src/index.ts"),
+      "@buddy/brokers": p("./packages/brokers/src/index.ts"),
       "@buddy/db": p("./packages/db/src/index.ts"),
       "@buddy/crypto": p("./packages/crypto/src/index.ts"),
     },

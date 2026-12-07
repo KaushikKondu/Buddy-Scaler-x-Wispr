@@ -22,6 +22,8 @@ pnpm start                                  # node apps/server/dist/index.js on 
 pnpm dev                                    # server via tsx watch + vite on :5173 (proxies /api and /ws to :3000)
 pnpm --filter @buddy/web build:demo         # single-file HTML demo (apps/web/dist-demo), whole engine runs in-browser
 docker compose up --build                   # full stack incl. whisper container; `docker compose watch` for rebuild-on-change
+pnpm desktop                                # Electron app (apps/desktop/scripts/dev.mjs); BUDDY_ACCOUNTS_URL=http://localhost:4000 to use accounts
+pnpm dev:accounts                           # accounts backend on :4000 (embedded Postgres unless DATABASE_URL)
 ```
 
 There is no CI workflow. Before pushing, run `pnpm typecheck && pnpm test && pnpm build`; `scripts/verify-fresh-clone.sh` checks that a fresh clone starts with no keys. A gitleaks pre-commit hook is configured.
@@ -38,6 +40,10 @@ packages/broker  Broker interface + PaperBroker + MockBroker (KiteBroker lives i
 apps/accounts    Accounts backend: Fastify + Better Auth (email/password, username, verification, reset, Google, bearer tokens), /api/me/* per-user routes
 packages/db      Drizzle schema + SQL migrations (packages/db/migrations, `pnpm --filter @buddy/db generate`); Postgres via DATABASE_URL, else embedded PGlite
 packages/crypto  AES-256-GCM seal/open for broker secrets, bound to user + connection; key ring for rotation
+packages/brokers Broker adapters (adapter.ts) + Kite (kite/) + IpGuard; MarketData/indianMarketOpen live in packages/broker
+apps/desktop     Electron app (main's shell): engine.ts runs buildApp in a utilityProcess on 127.0.0.1:47321 behind the local-auth cookie lock. For accounts, main.ts keeps the session token in the Keychain (safeStorage) and passes it over the parent port, opens Google sign-in in the browser and forwards buddy://auth?ott=… to the engine; ACCOUNTS_URL comes from engine-env.ts accountsUrl()
+
+With ACCOUNTS_URL set, apps/server/src/account.ts (AccountLink) signs one user in against apps/accounts: settings, paper book (PaperBroker.exportBook/importBook), Kite credentials and the audit log come from and go to the backend; trading routes refuse until signed in. Without it the server is a single local user (settings.json), as before. State-changing requests and the websocket are refused from foreign Origins.
 ```
 
 Workspace packages are consumed **as TypeScript source**: `main` points at `src/index.ts`, and each consumer aliases `@buddy/*` to the source (in `vitest.config.ts`, `apps/web/vite.config.ts` and the esbuild `--alias` flags in `apps/server/package.json`). If you add a package, add it to all three.
@@ -60,7 +66,7 @@ Conversation state is layered. Working memory is `draft`/`ask`, kept 5 min. `las
 
 **Market data:** `MarketData` interface (`apps/server/src/market/types.ts`), with `DemoMarket` (seeded simulated prices) or `KiteMarket`. After a Kite login, `connectKite` swaps the market, rebuilds the resolver from the real instrument master, and creates `KiteBroker`. `PaperBroker` fills against whichever market is active.
 
-**Persistence** lives in `BUDDY_DATA_DIR` (default `./data`, `/data` in docker): `settings.json` (risk + prefs), `audit.log` (JSONL of every utterance and reply), and `SecretStore` (AES-256-GCM encrypted keys pasted in the UI). Env vars override stored secrets. `config.ts` treats `.env.example` placeholder values (`your_*`, etc.) as unset.
+**Persistence** lives in `BUDDY_DATA_DIR` (default `./data`, `/data` in docker; the desktop app uses Electron's userData folder): `settings.json` (risk + prefs), `audit.log` (JSONL of every utterance and reply), and `SecretStore` (AES-256-GCM encrypted keys pasted in the UI). Env vars override stored secrets. `config.ts` treats `.env.example` placeholder values (`your_*`, etc.) as unset.
 
 ## Safety invariants (do not break)
 

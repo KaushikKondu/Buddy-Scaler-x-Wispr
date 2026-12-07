@@ -33,6 +33,9 @@ export type AccountsConfig = z.infer<typeof schema> & { authSecret: string; mast
 export function loadAccountsConfig(env: NodeJS.ProcessEnv = process.env): AccountsConfig {
   const clean: Record<string, string | undefined> = {};
   for (const [k, v] of Object.entries(env)) clean[k] = v === undefined || v.trim() === "" || PLACEHOLDER.test(v.trim()) ? undefined : v.trim();
+  // On Render the service's own address is provided as RENDER_EXTERNAL_URL.
+  if (!clean.ACCOUNTS_PUBLIC_URL && clean.RENDER_EXTERNAL_URL) clean.ACCOUNTS_PUBLIC_URL = clean.RENDER_EXTERNAL_URL;
+  if (!clean.ACCOUNTS_PORT && clean.RENDER && clean.PORT) clean.ACCOUNTS_PORT = clean.PORT;
   const c = schema.parse(clean);
   // Secrets not given are generated once and kept in the data folder, so sessions and stored broker
   // credentials survive restarts. Real hosting should set them explicitly.

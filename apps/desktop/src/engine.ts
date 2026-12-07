@@ -7,6 +7,7 @@
  */
 import { buildApp } from "../../server/src/app.js";
 import { loadConfig } from "../../server/src/config.js";
+import type { TokenStore } from "../../server/src/account.js";
 
 type ParentPort = { postMessage: (m: unknown) => void; on: (ev: "message", cb: (e: { data: unknown }) => void) => void };
 const parent = (process as unknown as { parentPort?: ParentPort }).parentPort;
@@ -16,28 +17,55 @@ const parent = (process as unknown as { parentPort?: ParentPort }).parentPort;
  * Electron hands it over the private parent port, never in the environment (other programs can read that).
  * Under plain Node (smoke tests) it comes from BUDDY_DESKTOP_TOKEN.
  */
-function receiveToken(): Promise<string> {
+function receiveToken(): Promise<{ token: string; accountToken?: string }> {
   if (!parent) {
     const t = process.env.BUDDY_DESKTOP_TOKEN;
-    return t ? Promise.resolve(t) : Promise.reject(new Error("BUDDY_DESKTOP_TOKEN is required when the engine runs outside Electron"));
+    return t ? Promise.resolve({ token: t }) : Promise.reject(new Error("BUDDY_DESKTOP_TOKEN is required when the engine runs outside Electron"));
   }
   return new Promise((resolve) => parent.on("message", (e) => {
-    const m = e.data as { type?: string; token?: string };
-    if (m?.type === "auth" && typeof m.token === "string") resolve(m.token);
+    const m = e.data as { type?: string; token?: string; accountToken?: string };
+    if (m?.type === "auth" && typeof m.token === "string") resolve({ token: m.token, accountToken: typeof m.accountToken === "string" ? m.accountToken : undefined });
   }));
+}
+
+/**
+ * The account session token lives in the macOS Keychain, which only the main process can reach (safeStorage).
+ * The main process hands it over at start; changes (sign in, sign out) are sent back to be saved there.
+ * Under plain Node there is no parent: the server's default store (encrypted file in the data folder) is used.
+ */
+function keychainStore(initial: string | undefined): TokenStore | undefined {
+  if (!parent) return undefined;
+  let current = initial;
+  return {
+    get: () => current,
+    set: (t) => { current = t; parent.postMessage({ type: "account-token", token: t ?? null }); },
+  };
 }
 
 async function main() {
   const cfg = loadConfig(process.env);
   if (cfg.HOST !== "127.0.0.1") throw new Error(`Desktop engine must bind 127.0.0.1, got ${cfg.HOST}`);
-  const token = await receiveToken();
-  const { app } = await buildApp({ config: cfg, localAuth: { token, origin: `http://${cfg.HOST}:${cfg.PORT}` } });
+  const { token, accountToken } = await receiveToken();
+  const { app, completeGoogle } = await buildApp({
+    config: cfg,
+    localAuth: { token, origin: `http://${cfg.HOST}:${cfg.PORT}` },
+    tokenStore: keychainStore(accountToken),
+    // Google sign-in happens in the system browser; the main process opens it (the engine has no shell access).
+    openExternal: parent ? (url) => parent.postMessage({ type: "open-external", url }) : undefined,
+  });
   await app.listen({ port: cfg.PORT, host: cfg.HOST });
   app.log.info(`Buddy engine on http://${cfg.HOST}:${cfg.PORT}`);
   parent?.postMessage({ type: "ready", port: cfg.PORT });
 
   const stop = () => { void app.close().finally(() => process.exit(0)); };
-  parent?.on("message", (e) => { if ((e.data as { type?: string })?.type === "stop") stop(); });
+  parent?.on("message", (e) => {
+    const m = e.data as { type?: string; ott?: string };
+    if (m?.type === "stop") stop();
+    // Google sign-in finished in the browser, which handed back buddy://auth?ott=… to the main process.
+    if (m?.type === "google" && typeof m.ott === "string") {
+      completeGoogle(m.ott).catch((err: Error) => app.log.warn({ err: err.message }, "Google sign-in could not be completed"));
+    }
+  });
   for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, stop);
 }
 

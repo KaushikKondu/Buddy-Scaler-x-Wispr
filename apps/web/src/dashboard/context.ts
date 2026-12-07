@@ -1,6 +1,6 @@
 import { createContext, useContext } from "react";
 
-export type SettingsTab = "voice" | "risk" | "broker" | "mode" | "display";
+export type SettingsTab = "account" | "voice" | "risk" | "broker" | "mode" | "display";
 
 /** App-level actions panels can trigger without prop drilling. */
 export interface DashboardActions {

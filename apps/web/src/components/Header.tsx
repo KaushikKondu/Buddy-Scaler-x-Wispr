@@ -8,6 +8,7 @@ import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import SettingsIcon from "@mui/icons-material/SettingsOutlined";
 import HelpIcon from "@mui/icons-material/HelpOutline";
+import PersonIcon from "@mui/icons-material/PersonOutline";
 import StopIcon from "@mui/icons-material/StopCircleOutlined";
 import { BUDDY_VERSION } from "@buddy/shared";
 import { useBuddy } from "../store";
@@ -18,8 +19,8 @@ import { EntityText } from "../ui/EntityText";
 import { FreshnessMeter } from "../ui/FreshnessMeter";
 import { Tag } from "../ui/Tag";
 
-export function Header({ onSettings }: { onSettings: () => void }) {
-  const { health, connected, positions, orders, lastDataAt, killSwitch, set } = useBuddy();
+export function Header({ onSettings, onAccount }: { onSettings: () => void; onAccount?: () => void }) {
+  const { health, connected, positions, orders, lastDataAt, killSwitch, set, account } = useBuddy();
   const [askStop, setAskStop] = useState(false);
   const live = health?.mode === "LIVE";
   const source = DEMO ? "Web demo prices" : health?.market === "kite" ? "Kite prices" : "Demo prices";
@@ -50,6 +51,11 @@ export function Header({ onSettings }: { onSettings: () => void }) {
           </Button>
         )}
         <Tooltip title="Take the tour"><IconButton aria-label="Take the tour" onClick={() => set({ tourOpen: true, tourStep: 0 })} sx={{ color: "text.secondary" }}><HelpIcon fontSize="small" /></IconButton></Tooltip>
+        {account?.status === "signed_in" && (
+          <Button color="inherit" startIcon={<PersonIcon fontSize="small" />} onClick={onAccount} sx={{ color: "text.secondary", flex: "none", textTransform: "none" }}>
+            <Box component="span" sx={{ display: { xs: "none", sm: "inline" } }}>{account.user.username ?? account.user.email}</Box>
+          </Button>
+        )}
         <Tooltip title="Settings"><IconButton aria-label="Settings" onClick={onSettings} sx={{ color: "text.secondary" }}><SettingsIcon fontSize="small" /></IconButton></Tooltip>
       </Toolbar>
       <ConfirmDialog

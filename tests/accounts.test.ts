@@ -92,6 +92,15 @@ describe("sign up, verify, log in", () => {
     const me = json(await ctx.app.inject({ url: "/api/me", headers: auth(s.token) }));
     expect(me).toMatchObject({ username: "karthik", email: "karthik@example.com", emailVerified: false });
   });
+  it("accepts sign-up and login from the desktop app's server (no Origin header) in production mode", async () => {
+    const prev = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      expect((await signUp("prod")).status).toBe(200);
+      const r = await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login: "prod", password: "correct horse battery" } });
+      expect(r.statusCode).toBe(200);
+    } finally { process.env.NODE_ENV = prev; }
+  });
   it("rejects bad usernames, short passwords and duplicate emails", async () => {
     expect((await signUp("Bad Name!")).status).toBe(400);
     expect((await ctx.app.inject({ method: "POST", url: "/api/auth/sign-up/email", payload: { email: "x@example.com", password: "short", name: "x", username: "xyz" } })).statusCode).toBe(400);

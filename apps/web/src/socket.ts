@@ -53,6 +53,7 @@ function handle(m: ServerMessage) {
     case "positions": s.set({ positions: m.positions }); break;
     case "orders": s.set({ orders: m.orders }); break;
     case "pnl": s.set({ pnl: { realised: m.realised, unrealised: m.unrealised, total: m.total, margins: m.margins }, lastDataAt: Date.now() }); break;
+    case "account": s.set({ account: m.account }); break;
     case "health": s.set({ health: m.health, lastHealthAt: Date.now(), ...(m.health.killSwitch !== undefined ? { killSwitch: m.health.killSwitch } : {}) }); break;
     case "risk": s.set({ risk: m.settings, dailyLossUsed: m.dailyLossUsed }); break;
     case "ticks": {

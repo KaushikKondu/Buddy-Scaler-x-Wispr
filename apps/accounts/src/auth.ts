@@ -23,6 +23,7 @@ export function createAuth(db: Db, cfg: AccountsConfig, mailer: Mailer, opts: { 
     secret: cfg.authSecret,
     database: drizzleAdapter(db, { provider: "pg", schema: authSchema }),
     telemetry: { enabled: false },
+    advanced: { ipAddress: { ipAddressHeaders: ["x-buddy-client-ip"] } },
     trustedOrigins: [cfg.ACCOUNTS_PUBLIC_URL, `${cfg.APP_SCHEME}://`],
     emailAndPassword: {
       enabled: true,

@@ -25,7 +25,33 @@ export function desktopToken(env: NodeJS.ProcessEnv, random: () => string): stri
   return given && /^[0-9a-f]{64}$/.test(given) ? given : random();
 }
 
-export function engineEnv(base: NodeJS.ProcessEnv, paths: { dataDir: string; webDist: string }, port = DESKTOP_PORT): NodeJS.ProcessEnv {
+/**
+ * The accounts backend this app signs in to. First match wins: BUDDY_ACCOUNTS_URL, then "accountsUrl" in
+ * <userData>/config.json, then the URL baked in at build time. None: Buddy runs as one local user, as before.
+ * Must be https (http only for localhost, for development).
+ */
+export function accountsUrl(env: NodeJS.ProcessEnv, fileConfig: { accountsUrl?: unknown } | null, builtIn?: string): string | undefined {
+  const pick = [env.BUDDY_ACCOUNTS_URL, fileConfig?.accountsUrl, builtIn].find((v): v is string => typeof v === "string" && v.trim() !== "");
+  if (!pick) return undefined;
+  let u: URL;
+  try { u = new URL(pick.trim()); } catch { return undefined; }
+  const local = u.hostname === "localhost" || u.hostname === "127.0.0.1";
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && local)) return undefined;
+  return u.origin;
+}
+
+/** The Google sign-in hand-back: buddy://auth?ott=<one-time token>. Anything else is ignored. */
+export function oneTimeTokenFrom(link: string | undefined): string | null {
+  if (!link) return null;
+  try {
+    const u = new URL(link);
+    if (u.protocol !== "buddy:" || u.hostname !== "auth") return null;
+    const ott = u.searchParams.get("ott");
+    return ott && /^[A-Za-z0-9_-]{8,200}$/.test(ott) ? ott : null;
+  } catch { return null; }
+}
+
+export function engineEnv(base: NodeJS.ProcessEnv, paths: { dataDir: string; webDist: string; accountsUrl?: string }, port = DESKTOP_PORT): NodeJS.ProcessEnv {
   const { BUDDY_DESKTOP_TOKEN: _secret, ...rest } = base; // the secret travels over the parent port, never in the environment
   return {
     ...rest,
@@ -35,5 +61,6 @@ export function engineEnv(base: NodeJS.ProcessEnv, paths: { dataDir: string; web
     BUDDY_DATA_DIR: paths.dataDir,
     WEB_DIST: paths.webDist,
     WHISPER_URL: whisperUrl(),
+    ...(paths.accountsUrl ? { ACCOUNTS_URL: paths.accountsUrl } : {}),
   };
 }

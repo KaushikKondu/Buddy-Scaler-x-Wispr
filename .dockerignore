@@ -5,3 +5,5 @@ node_modules
 data
 models
 .git
+apps/desktop/release
+apps/desktop/vendor
