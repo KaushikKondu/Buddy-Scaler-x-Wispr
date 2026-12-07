@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { WebSocket } from "ws";
 import { BUDDY_VERSION, type ClientMessage, type HealthStatus, type Margins, type Order, type Position, type RiskSettings, type ServerMessage, type TradingPrefs } from "@buddy/shared";
 import { InstrumentResolver } from "@buddy/nlu";
-import { PaperBroker, type Broker } from "@buddy/broker";
+import { OrderRateLimiter, PaperBroker, rateLimited, type Broker } from "@buddy/broker";
 import { loadConfig, type Config } from "./config.js";
 import { SecretStore } from "./secrets.js";
 import { DemoMarket } from "./market/demo.js";
@@ -18,11 +18,16 @@ import { WhisperClient } from "./speech/whisper.js";
 import { CloudWhisper } from "./speech/cloud.js";
 import { ClaudeFallback } from "./nlu/claude.js";
 import { Conversation } from "./conversation.js";
+import { registerLocalAuth, type LocalAuth } from "./local-auth.js";
 
 import { DEMO_RISK } from "@buddy/risk";
 export { DEMO_RISK };
 
-export interface AppOptions { config?: Config; tickMs?: number; whisperHealth?: boolean; clock?: () => Date }
+export interface AppOptions {
+  config?: Config; tickMs?: number; whisperHealth?: boolean; clock?: () => Date;
+  /** Desktop app only: require the per-launch secret on /api and /ws (see local-auth.ts). Web mode leaves it unset. */
+  localAuth?: LocalAuth;
+}
 
 export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyInstance; conversation: Conversation; market: () => MarketData; broker: () => Broker }> {
   const cfg = opts.config ?? loadConfig();
@@ -30,7 +35,9 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   const secrets = new SecretStore(cfg.BUDDY_DATA_DIR);
   const settingsFile = join(cfg.BUDDY_DATA_DIR, "settings.json");
   const auditFile = join(cfg.BUDDY_DATA_DIR, "audit.log");
-  const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? "info", redact: ["req.headers.authorization", "*.apiKey", "*.api_secret", "*.access_token"] } });
+  const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? "info", redact: ["req.headers.authorization", "req.headers.cookie", "*.apiKey", "*.api_secret", "*.access_token"] } });
+  // First thing, before any route: in the desktop app nothing answers without the window's secret.
+  if (opts.localAuth) registerLocalAuth(app, opts.localAuth);
 
   // ---- state ----
   let settings: { risk: RiskSettings | null; prefs?: TradingPrefs } = { risk: null };
@@ -51,6 +58,8 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   let kiteBroker: KiteBroker | undefined;
   let kiteState: HealthStatus["kite"] = kiteKey() ? "login required" : "not configured";
   const paper = new PaperBroker((s) => market.ltp(s), (s) => resolver.get(s));
+  // One limiter per Kite API key, kept across re-logins: at most 8 place/modify/cancel calls in any second.
+  const kiteOrderLimiter = new OrderRateLimiter(8, 1000);
 
   const broker = (): Broker => (mode === "LIVE" && kiteBroker ? kiteBroker : paper);
 
@@ -63,7 +72,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     market.stop?.();
     market = km;
     resolver = new InstrumentResolver(km.instruments());
-    kiteBroker = new KiteBroker(kc, (s) => resolver.get(s));
+    kiteBroker = rateLimited(new KiteBroker(kc, (s) => resolver.get(s)), kiteOrderLimiter);
     km.onTick((s, p) => paper.onTick(s, p));
     km.orderUpdate = () => { gen++; void refresh().catch(() => undefined); };
     kiteState = "connected";

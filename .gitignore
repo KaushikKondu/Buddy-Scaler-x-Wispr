@@ -9,3 +9,5 @@ models/
 .DS_Store
 coverage/
 hackathon/
+release/
+apps/desktop/vendor/

@@ -1,0 +1,72 @@
+{
+  "name": "@buddy/desktop",
+  "productName": "Buddy",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Buddy desktop app: the Buddy engine and web UI in Electron",
+  "type": "module",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "start": "electron .",
+    "dev": "node scripts/dev.mjs",
+    "dist": "npm --prefix ../web run build && node scripts/build.mjs && electron-builder --mac",
+    "dist:dir": "npm --prefix ../web run build && node scripts/build.mjs && electron-builder --dir",
+    "typecheck": "tsc --noEmit -p .",
+    "whisper": "bash scripts/build-whisper.sh"
+  },
+  "devDependencies": {
+    "@buddy/broker": "workspace:*",
+    "@buddy/nlu": "workspace:*",
+    "@buddy/risk": "workspace:*",
+    "@buddy/server": "workspace:*",
+    "@buddy/shared": "workspace:*",
+    "@types/node": "^22.0.0",
+    "electron": "45.6.1",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.6.0"
+  },
+  "build": {
+    "appId": "in.buddy.desktop",
+    "productName": "Buddy",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "dist/engine.mjs",
+      "dist/engine.mjs.map"
+    ],
+    "extraResources": [
+      {
+        "from": "../web/dist",
+        "to": "web"
+      },
+      {
+        "from": "vendor/whisper",
+        "to": "whisper"
+      }
+    ],
+    "npmRebuild": false,
+    "mac": {
+      "category": "public.app-category.finance",
+      "target": [
+        "dmg"
+      ],
+      "hardenedRuntime": true,
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "Buddy listens for your trading commands while you hold the talk key or the mic is on."
+      }
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    }
+  }
+}

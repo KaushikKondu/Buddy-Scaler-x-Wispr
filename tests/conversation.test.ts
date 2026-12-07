@@ -273,6 +273,69 @@ describe("Claude fallback guardrail", () => {
   });
 });
 
+describe("Claude-parsed commands always wait for confirm", () => {
+  /** Makes the Claude fallback "understand" the next unparseable command as `fields`. */
+  const claudeSays = (fields: Record<string, unknown>) => {
+    ctx.conversation["d"].claude = { ready: true, parse: async (text: string) => toIntent({ understood: true, ...fields }, text) };
+  };
+  const BUY_RELIANCE = { action: "BUY", instrumentText: "reliance", quantity: 10, unit: "SHARES" };
+
+  it("reads the order back and places nothing until 'confirm'", async () => {
+    claudeSays(BUY_RELIANCE);
+    expect(await say("reliance ke 10 wale chahiye bhai")).toMatch(/10 shares of RELIANCE.*Say confirm to place it/);
+    expect((await state()).orders).toHaveLength(0);
+    expect(await say("confirm")).toMatch(/Bought 10 RELIANCE/);
+    expect((await state()).positions[0]).toMatchObject({ tradingsymbol: "RELIANCE", quantity: 10 });
+  });
+
+  it("'no' drops it and nothing is placed", async () => {
+    claudeSays(BUY_RELIANCE);
+    expect(await say("reliance ke 10 wale chahiye bhai")).toMatch(/Say confirm/);
+    expect(await say("no")).toMatch(/won't place that order/);
+    expect(await say("confirm")).not.toMatch(/Bought/);
+    expect((await state()).orders).toHaveLength(0);
+  });
+
+  it("a confirm after the 15 s window is refused", async () => {
+    claudeSays(BUY_RELIANCE);
+    await say("reliance ke 10 wale chahiye bhai");
+    const conv = ctx.conversation as unknown as { now: () => number };
+    const real = conv.now; const later = real() + 16_000;
+    conv.now = () => later;
+    try { expect(await say("confirm")).not.toMatch(/Bought/); } finally { conv.now = real; }
+    expect((await state()).orders).toHaveLength(0);
+  });
+
+  it("the on-screen Confirm button works too, and re-checks risk first", async () => {
+    claudeSays(BUY_RELIANCE);
+    await say("reliance ke 10 wale chahiye bhai");
+    await ctx.conversation.confirmButton();
+    expect((await state()).positions[0]).toMatchObject({ tradingsymbol: "RELIANCE", quantity: 10 });
+  });
+
+  it("a Claude-parsed exit reads back the exact order and waits for confirm", async () => {
+    await say("buy 10 shares reliance");
+    claudeSays({ action: "EXIT", instrumentText: "reliance" });
+    expect(await say("reliance wala band kar do yaar")).toMatch(/Selling 10 shares of RELIANCE.*Say confirm/);
+    expect((await state()).positions[0].quantity).toBe(10);
+    await say("confirm");
+    expect((await state()).positions[0].quantity).toBe(0);
+  });
+
+  it("a Claude-parsed cancel waits for confirm, then cancels", async () => {
+    expect(await say("buy 10 shares reliance limit 1")).toMatch(/Limit order placed/);
+    claudeSays({ action: "CANCEL" });
+    expect(await say("woh wala hata do yaar")).toMatch(/Cancel your open order\? Say confirm/);
+    expect((await state()).orders[0].status).toBe("OPEN");
+    expect(await say("confirm")).toMatch(/Cancelled your RELIANCE order/);
+  });
+
+  it("rule-parsed orders stay instant", async () => {
+    claudeSays(BUY_RELIANCE);
+    expect(await say("buy 10 shares reliance")).toMatch(/^Done\. Bought 10 RELIANCE/);
+  });
+});
+
 describe("pipeline trace (Flow diagram)", () => {
   async function traced(text: string) {
     const seen: Array<{ stage: string; status: string; detail?: string }> = [];
