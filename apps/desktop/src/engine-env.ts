@@ -16,9 +16,19 @@ export const whisperUrl = (port = WHISPER_PORT) => `http://${DESKTOP_HOST}:${por
 export const whisperArgs = (modelPath: string, port = WHISPER_PORT) =>
   ["--host", DESKTOP_HOST, "--port", String(port), "-m", modelPath];
 
+/**
+ * The per-launch secret: random each launch. BUDDY_DESKTOP_TOKEN may supply it for scripted checks
+ * (scripts/verify-desktop.sh); anyone who can set Buddy's environment already controls this user account.
+ */
+export function desktopToken(env: NodeJS.ProcessEnv, random: () => string): string {
+  const given = env.BUDDY_DESKTOP_TOKEN;
+  return given && /^[0-9a-f]{64}$/.test(given) ? given : random();
+}
+
 export function engineEnv(base: NodeJS.ProcessEnv, paths: { dataDir: string; webDist: string }, port = DESKTOP_PORT): NodeJS.ProcessEnv {
+  const { BUDDY_DESKTOP_TOKEN: _secret, ...rest } = base; // the secret travels over the parent port, never in the environment
   return {
-    ...base,
+    ...rest,
     HOST: DESKTOP_HOST,
     PORT: String(port),
     PUBLIC_URL: desktopOrigin(port),

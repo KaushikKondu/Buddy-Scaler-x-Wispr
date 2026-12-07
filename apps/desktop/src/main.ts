@@ -12,11 +12,15 @@
  */
 import { app, BrowserWindow, dialog, session, shell, systemPreferences, utilityProcess, type UtilityProcess } from "electron";
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { desktopOrigin, engineEnv, whisperArgs, whisperUrl } from "./engine-env.js";
+import { DESKTOP_COOKIE } from "../../server/src/local-auth.js";
+import { desktopOrigin, desktopToken, engineEnv, whisperArgs, whisperUrl } from "./engine-env.js";
 
 const here = import.meta.dirname;
+// Per-launch secret: only this app's window gets it (as an HttpOnly cookie); the engine refuses /api and /ws without it.
+const token = desktopToken(process.env, () => randomBytes(32).toString("hex"));
 let engine: UtilityProcess | null = null;
 let whisper: ChildProcess | null = null;
 let win: BrowserWindow | null = null;
@@ -73,6 +77,7 @@ function startEngine(): Promise<number> {
       serviceName: "Buddy engine",
       stdio: "inherit",
     });
+    engine.postMessage({ type: "auth", token });
     engine.on("message", (m: { type?: string; port?: number; code?: string; message?: string }) => {
       if (m?.type === "ready" && m.port) resolve(m.port);
       if (m?.type === "error") reject(new Error(m.code === "EADDRINUSE" ? "Port 47321 is already in use. Is Buddy already running?" : m.message));
@@ -94,7 +99,7 @@ function lockPermissions(origin: string) {
   session.defaultSession.setPermissionCheckHandler((_wc, permission, requestingOrigin) => permission === "media" && ours(requestingOrigin));
 }
 
-function createWindow(origin: string) {
+async function createWindow(origin: string) {
   win = new BrowserWindow({
     width: 1600, height: 1000, minWidth: 1100, minHeight: 700, show: false,
     backgroundColor: "#0b0b0b", title: "Buddy",
@@ -111,7 +116,10 @@ function createWindow(origin: string) {
     if (u.protocol === "https:") void shell.openExternal(url);
   });
   win.on("closed", () => { win = null; });
-  void win.loadURL(`${origin}/`);
+  // The secret goes on as a cookie before the page loads. HttpOnly: page scripts can't read it.
+  // SameSite=Lax (not Strict) so it is still sent when the Zerodha login redirects back to /api/kite/callback.
+  await session.defaultSession.cookies.set({ url: origin, name: DESKTOP_COOKIE, value: token, httpOnly: true, sameSite: "lax" });
+  await win.loadURL(`${origin}/`);
 }
 
 /** Asks the engine to close cleanly; resolves when it has exited (force-killed after 2 s). */
@@ -136,8 +144,8 @@ else {
       const port = await startEngine();
       const origin = desktopOrigin(port);
       lockPermissions(origin);
-      createWindow(origin);
-      app.on("activate", () => { if (!win) createWindow(origin); });
+      await createWindow(origin);
+      app.on("activate", () => { if (!win) void createWindow(origin); });
     } catch (err) {
       dialog.showErrorBox("Buddy could not start", (err as Error).message);
       app.quit();

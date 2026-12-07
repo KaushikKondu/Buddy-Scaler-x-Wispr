@@ -18,11 +18,16 @@ import { WhisperClient } from "./speech/whisper.js";
 import { CloudWhisper } from "./speech/cloud.js";
 import { ClaudeFallback } from "./nlu/claude.js";
 import { Conversation } from "./conversation.js";
+import { registerLocalAuth, type LocalAuth } from "./local-auth.js";
 
 import { DEMO_RISK } from "@buddy/risk";
 export { DEMO_RISK };
 
-export interface AppOptions { config?: Config; tickMs?: number; whisperHealth?: boolean; clock?: () => Date }
+export interface AppOptions {
+  config?: Config; tickMs?: number; whisperHealth?: boolean; clock?: () => Date;
+  /** Desktop app only: require the per-launch secret on /api and /ws (see local-auth.ts). Web mode leaves it unset. */
+  localAuth?: LocalAuth;
+}
 
 export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyInstance; conversation: Conversation; market: () => MarketData; broker: () => Broker }> {
   const cfg = opts.config ?? loadConfig();
@@ -30,7 +35,9 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   const secrets = new SecretStore(cfg.BUDDY_DATA_DIR);
   const settingsFile = join(cfg.BUDDY_DATA_DIR, "settings.json");
   const auditFile = join(cfg.BUDDY_DATA_DIR, "audit.log");
-  const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? "info", redact: ["req.headers.authorization", "*.apiKey", "*.api_secret", "*.access_token"] } });
+  const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? "info", redact: ["req.headers.authorization", "req.headers.cookie", "*.apiKey", "*.api_secret", "*.access_token"] } });
+  // First thing, before any route: in the desktop app nothing answers without the window's secret.
+  if (opts.localAuth) registerLocalAuth(app, opts.localAuth);
 
   // ---- state ----
   let settings: { risk: RiskSettings | null; prefs?: TradingPrefs } = { risk: null };

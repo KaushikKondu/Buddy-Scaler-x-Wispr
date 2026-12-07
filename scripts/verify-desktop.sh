@@ -4,7 +4,8 @@
 #   2. the engine serves the web UI and starts in PAPER mode with demo data
 #   3. with demo risk limits, a typed command places a paper order
 #   4. local speech-to-text (bundled whisper.cpp) runs on 127.0.0.1:47322 and a spoken command places a paper order
-#   5. quitting the app stops the engine and whisper: ports free, no process left
+#   5. the desktop lock: only Buddy's window (per-launch secret cookie) can use /api and /ws; others get 401/403
+#   6. quitting the app stops the engine and whisper: ports free, no process left
 # It opens a Buddy window for a few seconds. Usage: scripts/verify-desktop.sh [--no-build]
 # BUDDY_APP=<path to packaged Buddy binary> checks a packaged build instead (implies --no-build).
 set -euo pipefail
@@ -15,6 +16,9 @@ WPORT=47322
 BASE="http://127.0.0.1:$PORT"
 DESKTOP="$ROOT/apps/desktop"
 TMP=$(mktemp -d)
+# The per-launch secret, supplied so this script can act as Buddy's window (a normal launch makes a random one).
+export BUDDY_DESKTOP_TOKEN=$(openssl rand -hex 32)
+AUTH=(-H "Cookie: buddy_desktop=$BUDDY_DESKTOP_TOKEN" -H "Origin: $BASE")
 ELECTRON_PID=""
 
 cleanup() {
@@ -52,8 +56,8 @@ else
 fi
 ELECTRON_PID=$!
 
-for _ in $(seq 1 60); do curl -sf "$BASE/api/health" >/dev/null 2>&1 && break; sleep 0.5; done
-HEALTH=$(curl -sf "$BASE/api/health") || fail "engine did not answer on $BASE"
+for _ in $(seq 1 60); do curl -sf "${AUTH[@]}" "$BASE/api/health" >/dev/null 2>&1 && break; sleep 0.5; done
+HEALTH=$(curl -sf "${AUTH[@]}" "$BASE/api/health") || fail "engine did not answer on $BASE"
 [[ "$HEALTH" == *'"mode":"PAPER"'* && "$HEALTH" == *'"market":"demo"'* ]] || fail "unexpected health: $HEALTH"
 pass "engine up in PAPER mode on demo data"
 [[ "$HEALTH" == *'"whisper":"ok"'* ]] || fail "local speech-to-text not available: $HEALTH"
@@ -68,8 +72,20 @@ pass "listens on 127.0.0.1 only"
 [[ $(curl -s -o /dev/null -w '%{http_code}' "$BASE/") == 200 ]] || fail "web UI not served"
 pass "web UI served"
 
-curl -sf -X POST -H 'content-type: application/json' -d "$RISK" "$BASE/api/risk" >/dev/null || fail "could not set demo risk limits"
-REPLY=$(curl -sf -X POST -H 'content-type: application/json' -d '{"text":"buy 10 shares reliance"}' "$BASE/api/command")
+# The window itself (cookie set by main before the page loads) must have been let in: no refusals logged yet.
+sleep 2
+grep -q "request refused" "$TMP/app.log" && fail "the app's own window was refused by the desktop lock"
+pass "Buddy's window is let in by the desktop lock"
+code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+[[ $(code "$BASE/api/state") == 401 ]] || fail "API answered without the secret"
+[[ $(code -X POST -H 'content-type: application/json' -d '{"text":"buy 10 shares reliance"}' "$BASE/api/command") == 401 ]] || fail "order endpoint answered without the secret"
+[[ $(code -H "Cookie: buddy_desktop=$(openssl rand -hex 32)" "$BASE/api/state") == 401 ]] || fail "API accepted a wrong secret"
+[[ $(code "${AUTH[@]/$BASE/https://evil.example}" "$BASE/api/state") == 403 ]] || fail "API accepted another site's Origin"
+[[ $(code -H "Host: evil.example:$PORT" "${AUTH[@]}" "$BASE/api/state") == 403 ]] || fail "API accepted a rebinding Host"
+pass "others refused: no secret 401, wrong secret 401, other site 403, DNS rebinding 403"
+
+curl -sf "${AUTH[@]}" -X POST -H 'content-type: application/json' -d "$RISK" "$BASE/api/risk" >/dev/null || fail "could not set demo risk limits"
+REPLY=$(curl -sf "${AUTH[@]}" -X POST -H 'content-type: application/json' -d '{"text":"buy 10 shares reliance"}' "$BASE/api/command")
 [[ "$REPLY" == *"Bought 10 RELIANCE"* ]] || fail "paper order not placed: $REPLY"
 pass "paper order placed: $(echo "$REPLY" | sed 's/.*"replies":\["\([^"]*\).*/\1/')"
 

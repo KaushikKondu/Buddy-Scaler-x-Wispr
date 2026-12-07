@@ -11,10 +11,27 @@ import { loadConfig } from "../../server/src/config.js";
 type ParentPort = { postMessage: (m: unknown) => void; on: (ev: "message", cb: (e: { data: unknown }) => void) => void };
 const parent = (process as unknown as { parentPort?: ParentPort }).parentPort;
 
+/**
+ * The per-launch secret every /api and /ws request must carry (see apps/server/src/local-auth.ts).
+ * Electron hands it over the private parent port, never in the environment (other programs can read that).
+ * Under plain Node (smoke tests) it comes from BUDDY_DESKTOP_TOKEN.
+ */
+function receiveToken(): Promise<string> {
+  if (!parent) {
+    const t = process.env.BUDDY_DESKTOP_TOKEN;
+    return t ? Promise.resolve(t) : Promise.reject(new Error("BUDDY_DESKTOP_TOKEN is required when the engine runs outside Electron"));
+  }
+  return new Promise((resolve) => parent.on("message", (e) => {
+    const m = e.data as { type?: string; token?: string };
+    if (m?.type === "auth" && typeof m.token === "string") resolve(m.token);
+  }));
+}
+
 async function main() {
   const cfg = loadConfig(process.env);
   if (cfg.HOST !== "127.0.0.1") throw new Error(`Desktop engine must bind 127.0.0.1, got ${cfg.HOST}`);
-  const { app } = await buildApp({ config: cfg });
+  const token = await receiveToken();
+  const { app } = await buildApp({ config: cfg, localAuth: { token, origin: `http://${cfg.HOST}:${cfg.PORT}` } });
   await app.listen({ port: cfg.PORT, host: cfg.HOST });
   app.log.info(`Buddy engine on http://${cfg.HOST}:${cfg.PORT}`);
   parent?.postMessage({ type: "ready", port: cfg.PORT });
