@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DESKTOP_PORT, engineEnv } from "../apps/desktop/src/engine-env.js";
+import { DESKTOP_PORT, engineEnv, whisperArgs, WHISPER_PORT } from "../apps/desktop/src/engine-env.js";
 import { loadConfig } from "../apps/server/src/config.js";
 
 describe("desktop engine environment", () => {
@@ -23,5 +23,14 @@ describe("desktop engine environment", () => {
     expect(cfg.KITE_API_KEY).toBeUndefined();
     expect(cfg.ANTHROPIC_API_KEY).toBeUndefined();
     expect(cfg.ALLOW_LIVE).toBe(false);
+  });
+
+  it("points the engine at the bundled local speech-to-text, which is loopback only too", () => {
+    const cfg = loadConfig(engineEnv({ WHISPER_URL: "http://whisper:8080" }, paths));
+    expect(cfg.WHISPER_URL).toBe(`http://127.0.0.1:${WHISPER_PORT}`);
+    const args = whisperArgs("/models/ggml-small-q5_1.bin");
+    expect(args[args.indexOf("--host") + 1]).toBe("127.0.0.1");
+    expect(args[args.indexOf("--port") + 1]).toBe(String(WHISPER_PORT));
+    expect(args[args.indexOf("-m") + 1]).toBe("/models/ggml-small-q5_1.bin");
   });
 });

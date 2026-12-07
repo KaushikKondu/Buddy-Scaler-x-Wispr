@@ -172,7 +172,7 @@ function demoMicOn() {
     detachVoice(); stream?.getTracks().forEach((t) => t.stop()); stream = null;
     useBuddy.getState().set({ micOn: false, uiState: "idle", micError: action === "stop-blocked"
       ? "The microphone is blocked in this preview. Type commands below, or run the Docker version for full voice."
-      : "Speech recognition isn't reachable here. Type commands below, or add an OpenAI API key in Settings for voice." });
+      : "Speech recognition isn't reachable here. Type commands below." });
     send({ type: "mic", on: false });
   };
   const heard = rec.onresult;
@@ -200,7 +200,7 @@ async function detectHeadphones() {
 export async function micOn(): Promise<void> {
   const route = speechRoute({ demo: DEMO, electron: isElectron(navigator.userAgent), health: useBuddy.getState().health });
   if (route === "unavailable") {
-    useBuddy.getState().set({ micOn: false, uiState: "idle", micError: "Voice needs speech-to-text: add your OpenAI API key in Settings, then turn the mic on again. You can type commands meanwhile." });
+    useBuddy.getState().set({ micOn: false, uiState: "idle", micError: "Voice is unavailable: Buddy's local speech engine isn't running. Restart Buddy to try again; you can type commands meanwhile." });
     return;
   }
   if (route === "browser") { demoMicOn(); return; }

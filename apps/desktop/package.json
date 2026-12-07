@@ -12,7 +12,8 @@
     "dev": "node scripts/dev.mjs",
     "dist": "npm --prefix ../web run build && node scripts/build.mjs && electron-builder --mac",
     "dist:dir": "npm --prefix ../web run build && node scripts/build.mjs && electron-builder --dir",
-    "typecheck": "tsc --noEmit -p ."
+    "typecheck": "tsc --noEmit -p .",
+    "whisper": "bash scripts/build-whisper.sh"
   },
   "devDependencies": {
     "@buddy/broker": "workspace:*",
@@ -45,6 +46,10 @@
       {
         "from": "../web/dist",
         "to": "web"
+      },
+      {
+        "from": "vendor/whisper",
+        "to": "whisper"
       }
     ],
     "npmRebuild": false,

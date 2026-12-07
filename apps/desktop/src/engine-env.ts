@@ -10,6 +10,12 @@ export const DESKTOP_PORT = 47321;
 export const DESKTOP_HOST = "127.0.0.1";
 export const desktopOrigin = (port = DESKTOP_PORT) => `http://${DESKTOP_HOST}:${port}`;
 
+/** Local speech-to-text (whisper.cpp's whisper-server, bundled with the app), also loopback only. */
+export const WHISPER_PORT = 47322;
+export const whisperUrl = (port = WHISPER_PORT) => `http://${DESKTOP_HOST}:${port}`;
+export const whisperArgs = (modelPath: string, port = WHISPER_PORT) =>
+  ["--host", DESKTOP_HOST, "--port", String(port), "-m", modelPath];
+
 export function engineEnv(base: NodeJS.ProcessEnv, paths: { dataDir: string; webDist: string }, port = DESKTOP_PORT): NodeJS.ProcessEnv {
   return {
     ...base,
@@ -18,5 +24,6 @@ export function engineEnv(base: NodeJS.ProcessEnv, paths: { dataDir: string; web
     PUBLIC_URL: desktopOrigin(port),
     BUDDY_DATA_DIR: paths.dataDir,
     WEB_DIST: paths.webDist,
+    WHISPER_URL: whisperUrl(),
   };
 }

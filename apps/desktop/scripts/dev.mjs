@@ -4,6 +4,7 @@
 //   2. bundles the desktop app (build.mjs)   -> apps/desktop/dist
 //   3. starts Electron and stays attached; Ctrl+C or closing the window quits both.
 import { spawn, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
@@ -24,6 +25,10 @@ function step(label, cmd, args, cwd) {
 
 if (!process.argv.includes("--skip-web")) step("Building the web UI", npm, ["run", "build", "--silent"], web);
 step("Bundling the desktop app", process.execPath, [p("./build.mjs")], desktop);
+if (!existsSync(p("../vendor/whisper/bin/whisper-server")) || !existsSync(p("../vendor/whisper/models/ggml-small-q5_1.bin"))) {
+  console.warn("\n! Local speech-to-text isn't built yet, so voice will be off (typing still works).");
+  console.warn("  Build it once with: npm run whisper --prefix apps/desktop   (needs cmake: brew install cmake)");
+}
 
 // The electron package exports the path of its downloaded binary.
 const require = createRequire(import.meta.url);

@@ -3,13 +3,15 @@
 #   1. the app starts its engine (utilityProcess) on 127.0.0.1:47321 and nowhere else
 #   2. the engine serves the web UI and starts in PAPER mode with demo data
 #   3. with demo risk limits, a typed command places a paper order
-#   4. quitting the app stops the engine: the port is free and no engine process is left
+#   4. local speech-to-text (bundled whisper.cpp) runs on 127.0.0.1:47322 and a spoken command places a paper order
+#   5. quitting the app stops the engine and whisper: ports free, no process left
 # It opens a Buddy window for a few seconds. Usage: scripts/verify-desktop.sh [--no-build]
 # BUDDY_APP=<path to packaged Buddy binary> checks a packaged build instead (implies --no-build).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 PORT=47321
+WPORT=47322
 BASE="http://127.0.0.1:$PORT"
 DESKTOP="$ROOT/apps/desktop"
 TMP=$(mktemp -d)
@@ -23,7 +25,7 @@ trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; [[ -f "$TMP/app.log" ]] && tail -20 "$TMP/app.log" >&2; exit 1; }
 pass() { echo "ok   $*"; }
 
-if lsof -nP -iTCP:$PORT -sTCP:LISTEN >/dev/null 2>&1; then fail "port $PORT is already in use (is Buddy running?)"; fi
+for p in $PORT $WPORT; do if lsof -nP -iTCP:$p -sTCP:LISTEN >/dev/null 2>&1; then fail "port $p is already in use (is Buddy running?)"; fi; done
 
 if [[ "${1:-}" != "--no-build" && -z "${BUDDY_APP:-}" ]]; then
   npm --prefix "$ROOT/apps/web" run build --silent >/dev/null
@@ -54,6 +56,10 @@ for _ in $(seq 1 60); do curl -sf "$BASE/api/health" >/dev/null 2>&1 && break; s
 HEALTH=$(curl -sf "$BASE/api/health") || fail "engine did not answer on $BASE"
 [[ "$HEALTH" == *'"mode":"PAPER"'* && "$HEALTH" == *'"market":"demo"'* ]] || fail "unexpected health: $HEALTH"
 pass "engine up in PAPER mode on demo data"
+[[ "$HEALTH" == *'"whisper":"ok"'* ]] || fail "local speech-to-text not available: $HEALTH"
+WLISTEN=$(lsof -nP -iTCP:$WPORT -sTCP:LISTEN | tail -n +2 | awk '{print $9}' | sort -u)
+[[ "$WLISTEN" == "127.0.0.1:$WPORT" ]] || fail "whisper must listen on 127.0.0.1 only, got: $WLISTEN"
+pass "local speech-to-text up on 127.0.0.1 only"
 
 LISTEN=$(lsof -nP -iTCP:$PORT -sTCP:LISTEN | tail -n +2 | awk '{print $9}' | sort -u)
 [[ "$LISTEN" == "127.0.0.1:$PORT" ]] || fail "engine must listen on 127.0.0.1 only, got: $LISTEN"
@@ -67,15 +73,23 @@ REPLY=$(curl -sf -X POST -H 'content-type: application/json' -d '{"text":"buy 10
 [[ "$REPLY" == *"Bought 10 RELIANCE"* ]] || fail "paper order not placed: $REPLY"
 pass "paper order placed: $(echo "$REPLY" | sed 's/.*"replies":\["\([^"]*\).*/\1/')"
 
+say -o "$TMP/voice.wav" --data-format=LEI16@16000 "Buy 10 shares of Reliance"
+VOICE=$(node "$ROOT/scripts/voice-check.mjs" "$TMP/voice.wav") || fail "voice command failed: $VOICE"
+[[ "$VOICE" == *"Bought 10 RELIANCE"* ]] || fail "spoken order not placed: $VOICE"
+pass "spoken order placed: $(echo "$VOICE" | sed 's/.*"transcript":"\([^"]*\)".*"replies":\["\([^"]*\).*/heard "\1" -> \2/')"
+
 [[ -d "$TMP/userdata" ]] && [[ -n "$(ls "$TMP/userdata")" ]] || fail "app did not use its own data folder"
 pass "data kept in the app's own folder"
 
 kill -TERM "$ELECTRON_PID"
-for _ in $(seq 1 20); do kill -0 "$ELECTRON_PID" 2>/dev/null || break; sleep 0.25; done
+# The app waits for the engine and whisper to exit before it quits (up to ~2 s), so give it 8 s.
+for _ in $(seq 1 32); do kill -0 "$ELECTRON_PID" 2>/dev/null || break; sleep 0.25; done
 kill -0 "$ELECTRON_PID" 2>/dev/null && fail "app did not quit"
 sleep 0.5
 lsof -nP -iTCP:$PORT -sTCP:LISTEN >/dev/null 2>&1 && fail "engine still listening after quit"
 pgrep -f "dist/engine.mjs" >/dev/null && fail "engine process left running after quit"
-pass "quit stops the engine; port free"
+lsof -nP -iTCP:$WPORT -sTCP:LISTEN >/dev/null 2>&1 && fail "whisper still listening after quit"
+pgrep -f "bin/whisper-server" >/dev/null && fail "whisper process left running after quit"
+pass "quit stops the engine and whisper; ports free"
 
 echo "Desktop app verified."
