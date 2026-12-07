@@ -26,7 +26,7 @@ pass() { echo "ok   $*"; }
 if lsof -nP -iTCP:$PORT -sTCP:LISTEN >/dev/null 2>&1; then fail "port $PORT is already in use (is Buddy running?)"; fi
 
 if [[ "${1:-}" != "--no-build" && -z "${BUDDY_APP:-}" ]]; then
-  pnpm --filter @buddy/web build >/dev/null
+  npm --prefix "$ROOT/apps/web" run build --silent >/dev/null
   node "$DESKTOP/scripts/build.mjs" >/dev/null 2>&1
 fi
 if [[ -n "${BUDDY_APP:-}" ]]; then

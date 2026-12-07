@@ -8,7 +8,7 @@
   "engines": { "node": ">=22" },
   "scripts": {
     "dev": "pnpm -r --parallel --filter ./apps/server --filter ./apps/web dev",
-    "desktop": "pnpm --filter @buddy/desktop dev",
+    "desktop": "node apps/desktop/scripts/dev.mjs",
     "build": "pnpm --filter @buddy/web build && pnpm --filter @buddy/server build",
     "start": "node apps/server/dist/index.js",
     "test": "vitest run",
