@@ -61,7 +61,13 @@
       "hardenedRuntime": true,
       "extendInfo": {
         "NSMicrophoneUsageDescription": "Buddy listens for your trading commands while you hold the talk key or the mic is on."
-      }
+      },
+      "identity": "-",
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "binaries": [
+        "Contents/Resources/whisper/bin/whisper-server"
+      ]
     },
     "win": {
       "target": [
