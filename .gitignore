@@ -8,4 +8,5 @@ models/
 *.log
 .DS_Store
 coverage/
-hackathon/release/
+hackathon/
+release/
