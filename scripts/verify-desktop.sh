@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Checks the Electron desktop app end to end, with no keys and a throwaway data folder:
+#   1. the app starts its engine (utilityProcess) on 127.0.0.1:47321 and nowhere else
+#   2. the engine serves the web UI and starts in PAPER mode with demo data
+#   3. with demo risk limits, a typed command places a paper order
+#   4. quitting the app stops the engine: the port is free and no engine process is left
+# It opens a Buddy window for a few seconds. Usage: scripts/verify-desktop.sh [--no-build]
+# BUDDY_APP=<path to packaged Buddy binary> checks a packaged build instead (implies --no-build).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ROOT=$PWD
+PORT=47321
+BASE="http://127.0.0.1:$PORT"
+DESKTOP="$ROOT/apps/desktop"
+TMP=$(mktemp -d)
+ELECTRON_PID=""
+
+cleanup() {
+  if [[ -n "$ELECTRON_PID" ]] && kill -0 "$ELECTRON_PID" 2>/dev/null; then kill "$ELECTRON_PID" 2>/dev/null || true; fi
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+fail() { echo "FAIL: $*" >&2; [[ -f "$TMP/app.log" ]] && tail -20 "$TMP/app.log" >&2; exit 1; }
+pass() { echo "ok   $*"; }
+
+if lsof -nP -iTCP:$PORT -sTCP:LISTEN >/dev/null 2>&1; then fail "port $PORT is already in use (is Buddy running?)"; fi
+
+if [[ "${1:-}" != "--no-build" && -z "${BUDDY_APP:-}" ]]; then
+  pnpm --filter @buddy/web build >/dev/null
+  node "$DESKTOP/scripts/build.mjs" >/dev/null 2>&1
+fi
+if [[ -n "${BUDDY_APP:-}" ]]; then
+  [[ -x "$BUDDY_APP" ]] || fail "packaged app not found: $BUDDY_APP"
+  pass "packaged app: $BUDDY_APP"
+else
+  [[ -f "$ROOT/apps/web/dist/index.html" && -f "$DESKTOP/dist/main.js" && -f "$DESKTOP/dist/engine.mjs" ]] || fail "build output missing"
+  pass "web and desktop bundles built"
+fi
+
+# DEMO_RISK straight from the source, so this script never drifts from the real limits.
+"$DESKTOP/node_modules/.bin/esbuild" "$ROOT/packages/risk/src/index.ts" --bundle --format=esm --platform=node --outfile="$TMP/risk.mjs" --log-level=error
+RISK=$(node -e "import('$TMP/risk.mjs').then(m => console.log(JSON.stringify(m.DEMO_RISK)))")
+
+# Electron keeps its data in a throwaway folder for this run (never the real Buddy data).
+# exec: so $! is Electron itself and the quit signal below reaches it.
+if [[ -n "${BUDDY_APP:-}" ]]; then
+  (LOG_LEVEL=warn exec "$BUDDY_APP" --user-data-dir="$TMP/userdata" >"$TMP/app.log" 2>&1) &
+else
+  (cd "$DESKTOP" && LOG_LEVEL=warn exec "$DESKTOP/node_modules/.bin/electron" . --user-data-dir="$TMP/userdata" >"$TMP/app.log" 2>&1) &
+fi
+ELECTRON_PID=$!
+
+for _ in $(seq 1 60); do curl -sf "$BASE/api/health" >/dev/null 2>&1 && break; sleep 0.5; done
+HEALTH=$(curl -sf "$BASE/api/health") || fail "engine did not answer on $BASE"
+[[ "$HEALTH" == *'"mode":"PAPER"'* && "$HEALTH" == *'"market":"demo"'* ]] || fail "unexpected health: $HEALTH"
+pass "engine up in PAPER mode on demo data"
+
+LISTEN=$(lsof -nP -iTCP:$PORT -sTCP:LISTEN | tail -n +2 | awk '{print $9}' | sort -u)
+[[ "$LISTEN" == "127.0.0.1:$PORT" ]] || fail "engine must listen on 127.0.0.1 only, got: $LISTEN"
+pass "listens on 127.0.0.1 only"
+
+[[ $(curl -s -o /dev/null -w '%{http_code}' "$BASE/") == 200 ]] || fail "web UI not served"
+pass "web UI served"
+
+curl -sf -X POST -H 'content-type: application/json' -d "$RISK" "$BASE/api/risk" >/dev/null || fail "could not set demo risk limits"
+REPLY=$(curl -sf -X POST -H 'content-type: application/json' -d '{"text":"buy 10 shares reliance"}' "$BASE/api/command")
+[[ "$REPLY" == *"Bought 10 RELIANCE"* ]] || fail "paper order not placed: $REPLY"
+pass "paper order placed: $(echo "$REPLY" | sed 's/.*"replies":\["\([^"]*\).*/\1/')"
+
+[[ -d "$TMP/userdata" ]] && [[ -n "$(ls "$TMP/userdata")" ]] || fail "app did not use its own data folder"
+pass "data kept in the app's own folder"
+
+kill -TERM "$ELECTRON_PID"
+for _ in $(seq 1 20); do kill -0 "$ELECTRON_PID" 2>/dev/null || break; sleep 0.25; done
+kill -0 "$ELECTRON_PID" 2>/dev/null && fail "app did not quit"
+sleep 0.5
+lsof -nP -iTCP:$PORT -sTCP:LISTEN >/dev/null 2>&1 && fail "engine still listening after quit"
+pgrep -f "dist/engine.mjs" >/dev/null && fail "engine process left running after quit"
+pass "quit stops the engine; port free"
+
+echo "Desktop app verified."
