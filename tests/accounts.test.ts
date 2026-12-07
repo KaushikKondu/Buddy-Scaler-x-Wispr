@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { brokerConnections } from "@buddy/db";
 import { keyRingFrom, newMasterKey, open, seal } from "@buddy/crypto";
 import { buildAccountsApp, type AccountsApp } from "../apps/accounts/src/app.js";
@@ -12,9 +12,12 @@ let dir: string;
 let ctx: AccountsApp;
 const BASE = "http://localhost:4000";
 
+// Set TEST_DATABASE_URL to run these against a real Postgres server instead of the embedded one.
+const TEST_DB = process.env.TEST_DATABASE_URL;
 async function start(rateLimit = false) {
   dir = mkdtempSync(join(tmpdir(), "buddy-accounts-"));
-  ctx = await buildAccountsApp({ config: loadAccountsConfig({ BUDDY_DATA_DIR: dir, ACCOUNTS_PUBLIC_URL: BASE } as NodeJS.ProcessEnv), inMemoryDb: true, rateLimit, logger: false });
+  ctx = await buildAccountsApp({ config: loadAccountsConfig({ BUDDY_DATA_DIR: dir, ACCOUNTS_PUBLIC_URL: BASE } as NodeJS.ProcessEnv), inMemoryDb: !TEST_DB, databaseUrl: TEST_DB, rateLimit, logger: false });
+  if (TEST_DB) await ctx.db.execute(sql`TRUNCATE users, sessions, accounts, verifications, user_settings, broker_connections, paper_orders, paper_positions, audit_events CASCADE`);
 }
 beforeEach(async () => { await start(); });
 afterEach(async () => { await ctx.app.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -41,7 +44,7 @@ async function verifiedUser(username: string) {
 describe("starts with nothing configured", () => {
   it("embedded database, emails printed to the log, Google hidden", async () => {
     const h = json(await ctx.app.inject({ url: "/api/health" }));
-    expect(h).toMatchObject({ server: "ok", database: "embedded", google: "key not set" });
+    expect(h).toMatchObject({ server: "ok", database: TEST_DB ? "postgres" : "embedded", google: "key not set" });
     expect(h.email).toMatch(/printed to log/);
     expect((await ctx.app.inject({ url: "/desktop/google" })).statusCode).toBe(404);
   });
