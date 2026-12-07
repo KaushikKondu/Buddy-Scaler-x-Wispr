@@ -186,8 +186,17 @@ async function detectHeadphones() {
   } catch { useBuddy.getState().set({ headphones: false }); }
 }
 
+/**
+ * The server has no speech-to-text when neither the local whisper container nor a cloud key is available
+ * (e.g. hosted on a small free instance). Then the browser's own recogniser does it, as in the web demo.
+ */
+function serverHasNoSpeech(): boolean {
+  const h = useBuddy.getState().health;
+  return !!h && h.whisper !== "ok" && h.openai !== "ready";
+}
+
 export async function micOn(): Promise<void> {
-  if (DEMO) { demoMicOn(); return; }
+  if (DEMO || serverHasNoSpeech()) { demoMicOn(); return; }
   const s = useBuddy.getState();
   if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
     s.set({ micError: "Microphone needs localhost or HTTPS. Use text input instead." });
