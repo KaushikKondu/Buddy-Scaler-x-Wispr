@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { WebSocket } from "ws";
 import { BUDDY_VERSION, type ClientMessage, type HealthStatus, type Margins, type Order, type Position, type RiskSettings, type ServerMessage, type TradingPrefs } from "@buddy/shared";
 import { InstrumentResolver } from "@buddy/nlu";
-import { OrderRateLimiter, PaperBroker, rateLimited, type Broker } from "@buddy/broker";
+import { BrokerError, OrderRateLimiter, PaperBroker, rateLimited, type Broker } from "@buddy/broker";
 import { loadConfig, type Config } from "./config.js";
 import { SecretStore } from "./secrets.js";
 import { DemoMarket } from "./market/demo.js";
@@ -34,6 +34,8 @@ export interface AppOptions {
   openExternal?: (url: string) => void;
   /** Kite client factory; tests pass a fake so no request reaches Zerodha. */
   createKite?: typeof createKite;
+  /** Kite market-data factory (instrument master + live ticker); tests pass a fake. */
+  createKiteMarket?: (kc: ReturnType<typeof createKite>, apiKey: string, accessToken: string) => KiteMarket;
 }
 
 export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyInstance; conversation: Conversation; market: () => MarketData; broker: () => Broker; account: AccountLink; completeGoogle: (ott: string) => Promise<void> }> {
@@ -80,7 +82,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   const demo = new DemoMarket(opts.clock, 42, opts.tickMs ?? 1000);
   let market: MarketData = demo;
   let resolver = new InstrumentResolver(market.instruments());
-  let kiteBroker: KiteBroker | undefined;
+  let kiteBroker: Broker | undefined;
   let kiteState: HealthStatus["kite"] = kiteKey() ? "login required" : "not configured";
   const paper = new PaperBroker((s) => market.ltp(s), (s) => resolver.get(s));
   // One limiter per Kite API key, kept across re-logins: at most 8 place/modify/cancel calls in any second.
@@ -88,25 +90,82 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
 
   const broker = (): Broker => (mode === "LIVE" && kiteBroker ? kiteBroker : paper);
 
-  async function connectKite(accessToken: string) {
+  // ---- Kite session health (2-E): never show "connected" with a dead token ----
+  /** The Zerodha account behind today's session, from Kite's own profile (shown on screen, read back with live orders). */
+  let kiteAccount: { userId: string; userName: string } | null = null;
+  let kiteConn: ReturnType<typeof createKite> | null = null;
+  let kiteExpiryTimer: ReturnType<typeof setTimeout> | undefined;
+  // Set once the WebSocket fan-out exists; a session can end before that (e.g. a dead token at start-up).
+  let notify: (m: ServerMessage) => void = () => {};
+
+  /** A Kite error that means the session is gone (expired, revoked, logged in elsewhere). */
+  const isSessionGone = (e: unknown) => e instanceof BrokerError ? e.code === "TOKEN" : (e as { error_type?: string })?.error_type === "TokenException";
+
+  /** Live broker whose session errors end the session at once, instead of failing order after order. */
+  function watchSession(b: Broker): Broker {
+    return new Proxy(b, {
+      get(t, prop, r) {
+        const v = Reflect.get(t, prop, r);
+        if (typeof v !== "function") return v;
+        return (...args: unknown[]) => {
+          const out = (v as (...a: unknown[]) => unknown).apply(t, args);
+          if (out instanceof Promise) return out.catch((e) => { if (isSessionGone(e)) void endKiteSession("Zerodha ended the session"); throw e; });
+          return out;
+        };
+      },
+    });
+  }
+
+  /** Back to paper and demo prices, forget today's token, and tell the trader why. */
+  async function endKiteSession(reason: string, opts: { revoke?: boolean } = {}) {
+    const token = secrets.get(kiteTokenKey());
+    if (opts.revoke && token && kiteConn) {
+      // Logging out revokes the token at Zerodha, so a copy of it stops working too. Best effort, 5 s cap.
+      await Promise.race([kiteConn.invalidateAccessToken(token).catch(() => false), new Promise((r) => setTimeout(r, 5000))]);
+    }
+    const wasConnected = kiteState === "connected";
+    clearTimeout(kiteExpiryTimer);
+    secrets.set(kiteTokenKey(), undefined);
+    secrets.set(kiteExpiryKey(), undefined);
+    kiteConn = null; kiteAccount = null;
+    disconnectKite();
+    audit("kite_session_ended", { reason });
+    if (brokerCreds) void account.brokerStatus(brokerCreds.id, "login_needed").catch(() => undefined);
+    if (wasConnected) {
+      gen++;
+      notify({ type: "reply", text: `Your Zerodha session has ended (${reason}). Buddy is back on paper trading; log in to Zerodha again to trade live.`, speak: false });
+      notify({ type: "health", health: await health() });
+    }
+  }
+
+  async function connectKite(accessToken: string, expiresAt: number) {
     const key = kiteKey();
     if (!key) return;
     const kc = kiteFor(key, accessToken);
-    const km = new KiteMarket(kc, key, accessToken);
+    // Ask Zerodha first: a revoked or expired token fails here, before anything shows as connected.
+    const profile = await kc.getProfile();
+    const km = opts.createKiteMarket ? opts.createKiteMarket(kc, key, accessToken) : new KiteMarket(kc, key, accessToken);
     await km.load();
     market.stop?.();
     market = km;
     resolver = new InstrumentResolver(km.instruments());
-    kiteBroker = rateLimited(new KiteBroker(kc, (s) => resolver.get(s)), kiteOrderLimiter);
+    kiteBroker = watchSession(rateLimited(new KiteBroker(kc, (s) => resolver.get(s)), kiteOrderLimiter));
     km.onTick((s, p) => paper.onTick(s, p));
     km.orderUpdate = () => { gen++; void refresh().catch(() => undefined); };
+    kiteConn = kc;
+    kiteAccount = { userId: profile.user_id, userName: profile.user_name };
     kiteState = "connected";
+    // Kite tokens die at 06:00 IST: end the session then rather than letting orders fail.
+    clearTimeout(kiteExpiryTimer);
+    kiteExpiryTimer = setTimeout(() => void endKiteSession("it expired at 6:00 AM"), Math.max(0, Math.min(expiresAt - Date.now(), 2 ** 31 - 1)));
+    kiteExpiryTimer.unref?.();
   }
 
   /** Back to demo prices and paper trading, e.g. after logging out or switching account. */
   function disconnectKite() {
     if (market !== demo) { market.stop?.(); market = demo; resolver = new InstrumentResolver(demo.instruments()); }
     kiteBroker = undefined;
+    kiteConn = null; kiteAccount = null; clearTimeout(kiteExpiryTimer);
     mode = "PAPER";
     kiteState = kiteKey() ? "login required" : "not configured";
   }
@@ -115,14 +174,21 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     const storedToken = secrets.get(kiteTokenKey());
     const storedExpiry = Number(secrets.get(kiteExpiryKey()) ?? 0);
     if (kiteKey() && storedToken && storedExpiry > Date.now()) {
-      try { await connectKite(storedToken); } catch (e) { app.log.warn({ err: (e as Error).message }, "Kite session invalid, using demo data"); kiteState = "login required"; }
-    }
+      try { await connectKite(storedToken, storedExpiry); }
+      catch (e) {
+        app.log.warn({ err: (e as Error).message }, "Kite session invalid, using demo data");
+        // A token Zerodha no longer accepts is useless: forget it so the UI asks for a fresh login.
+        if (isSessionGone(e)) { secrets.set(kiteTokenKey(), undefined); secrets.set(kiteExpiryKey(), undefined); }
+        kiteState = "login required";
+      }
+    } else if (storedToken) { secrets.set(kiteTokenKey(), undefined); secrets.set(kiteExpiryKey(), undefined); }
   }
   await resumeKite();
 
   // ---- websocket fan-out ----
   const clients = new Set<WebSocket>();
   const send = (m: ServerMessage) => { const s = JSON.stringify(m); for (const c of clients) if (c.readyState === 1) c.send(s); };
+  notify = send;
   const audit = (event: string, data: unknown) => {
     try { appendFileSync(auditFile, JSON.stringify({ t: new Date().toISOString(), user: account.current?.id, event, data }) + "\n"); } catch { /* best effort */ }
     if (["order", "risk", "claude_fallback", "kill_switch", "mode", "settings"].includes(event)) account.audit(event, data);
@@ -133,7 +199,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   let whisperOk = opts.whisperHealth ?? false;
   async function health(): Promise<HealthStatus> {
     return {
-      server: "ok", whisper: whisperOk ? "ok" : "unavailable", openai: cloudStt.ready ? "ready" : "key not set", kite: kiteState, claude: claude.ready ? "ready" : "key not set",
+      server: "ok", whisper: whisperOk ? "ok" : "unavailable", openai: cloudStt.ready ? "ready" : "key not set", kite: kiteState, kiteAccount: kiteAccount ?? undefined, claude: claude.ready ? "ready" : "key not set",
       market: market.source, mode, liveAllowed: cfg.ALLOW_LIVE, ipGuard: (await ipGuard.check()).status, version: BUDDY_VERSION,
     };
   }
@@ -276,7 +342,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   const ipTimer = setInterval(() => { if (mode === "LIVE") void ipGuard.check(true); }, 30_000);
   const healthTimer = setInterval(async () => { whisperOk = await whisper.healthy(); send({ type: "health", health: await health() }); }, 10000);
   if (opts.whisperHealth === undefined) void whisper.healthy().then((ok) => { whisperOk = ok; });
-  app.addHook("onClose", async () => { clearInterval(tickTimer); clearInterval(healthTimer); clearInterval(ipTimer); clearInterval(auditTimer); clearTimeout(paperTimer); clearTimeout(resumeTimer); closed = true; await account.flushAudit(); market.stop(); demo.stop(); });
+  app.addHook("onClose", async () => { clearTimeout(kiteExpiryTimer); clearInterval(tickTimer); clearInterval(healthTimer); clearInterval(ipTimer); clearInterval(auditTimer); clearTimeout(paperTimer); clearTimeout(resumeTimer); closed = true; await account.flushAudit(); market.stop(); demo.stop(); });
 
   // ---- routes ----
   // Only Buddy's own window may drive it: browsers let any website call localhost and open websockets to it,
@@ -360,8 +426,8 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   });
   app.post<{ Params: { id: string } }>("/api/account/brokers/:id/delete", async (req, reply) => {
     try {
+      await endKiteSession("the Zerodha connection was removed", { revoke: true });
       await account.deleteBroker(req.params.id);
-      secrets.set(kiteTokenKey(), undefined);
       await loadBrokerCreds(); applyStaticIps(); disconnectKite();
       send({ type: "health", health: await health() });
       return { ok: true };
@@ -459,9 +525,11 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     try {
       const session = await kiteFor(key).generateSession(token, secret);
       const expires = nextKiteExpiry();
+      // Connect (which checks the token with Zerodha) before storing it: a rejected token is never saved.
+      await connectKite(session.access_token, expires);
       secrets.set(kiteTokenKey(), session.access_token);
       secrets.set(kiteExpiryKey(), String(expires));
-      await connectKite(session.access_token);
+      audit("kite_login", { userId: kiteAccount?.userId });
       if (brokerCreds) void account.brokerStatus(brokerCreds.id, "connected", expires).catch(() => undefined);
       send({ type: "health", health: await health() });
       return reply.type("text/html").send(kiteDone(true, "You're logged in to Zerodha for today. This window closes by itself."));
@@ -469,6 +537,12 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
       app.log.warn({ err: (e as Error).message }, "Kite login failed");
       return reply.code(400).type("text/html").send(kiteDone(false, "Zerodha didn't accept the login. Check your Kite API secret in Settings → Connections and try again."));
     }
+  });
+
+  /** Log out of Zerodha: revoke today's token at Kite, then back to paper. The saved API key and secret stay. */
+  app.post("/api/kite/logout", async () => {
+    await endKiteSession("you logged out of Zerodha", { revoke: true });
+    return { kite: kiteState };
   });
 
   app.get("/ws", { websocket: true }, (socket) => {

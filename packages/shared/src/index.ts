@@ -163,6 +163,8 @@ export interface HealthStatus {
   /** Cloud speech-to-text (OpenAI Whisper API). Used first when a key is set; the local whisper is the fallback. */
   openai: "key not set" | "ready";
   kite: "not configured" | "login required" | "connected";
+  /** The Zerodha account of today's session (from Kite's profile), when connected. */
+  kiteAccount?: { userId: string; userName: string };
   claude: "key not set" | "ready";
   market: "demo" | "kite";
   mode: "PAPER" | "LIVE";

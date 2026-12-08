@@ -84,7 +84,7 @@ export function healthFacts(h: HealthStatus | null): Fact[] {
   if (!h) return [];
   return [
     ["Market data", h.market === "kite" ? "Kite live" : "Demo", h.market === "kite" ? "ok" : "neutral"],
-    ["Zerodha Kite", h.kite, h.kite === "connected" ? "ok" : h.kite === "login required" ? "warn" : "neutral"],
+    ["Zerodha Kite", h.kite === "connected" && h.kiteAccount ? `connected · ${h.kiteAccount.userId}` : h.kite, h.kite === "connected" ? "ok" : h.kite === "login required" ? "warn" : "neutral"],
     ["Speech-to-text", DEMO ? "browser" : h.openai === "ready" ? "cloud (fast)" : `local ${h.whisper}`, DEMO ? "neutral" : h.openai === "ready" || h.whisper === "ok" ? "ok" : "error"],
     ["Static IP check", h.ipGuard === "not configured" ? "optional · not added" : h.ipGuard, h.ipGuard === "match" ? "ok" : h.ipGuard === "mismatch" || h.ipGuard === "unknown" ? "error" : "neutral"],
     ["Live trading", h.liveAllowed ? "available" : "not available here", h.liveAllowed ? "warn" : "neutral"],

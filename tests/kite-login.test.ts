@@ -99,3 +99,108 @@ describe("Kite login through the server (fake Kite, nothing reaches Zerodha)", (
   });
 });
 
+// ---------------------------------------------------------------------------------------------------------------
+// 2-E: token health. A fake Zerodha records every call; Buddy's demo market stands in for Kite's live feed.
+// ---------------------------------------------------------------------------------------------------------------
+import { vi } from "vitest";
+import { DemoMarket } from "../apps/server/src/market/demo.js";
+
+type FakeZerodha = { revoked: string[]; profileCalls: number; tokenValid: (t: string) => boolean };
+
+function fakeZerodha(z: FakeZerodha) {
+  const createKite = ((_key: string, accessToken?: string) => ({
+    generateSession: async () => ({ access_token: "tok-1" }),
+    getProfile: async () => {
+      z.profileCalls++;
+      if (!accessToken || !z.tokenValid(accessToken)) throw Object.assign(new Error("Incorrect `api_key` or `access_token`."), { error_type: "TokenException" });
+      return { user_id: "AB1234", user_name: "Test Trader" };
+    },
+    invalidateAccessToken: async (t: string) => { z.revoked.push(t); return true; },
+  })) as unknown as NonNullable<Parameters<typeof buildApp>[0]>["createKite"];
+  const createKiteMarket = (() => Object.assign(new DemoMarket(undefined, 7, 0), { load: async () => {}, onTick: () => {}, orderUpdate: undefined })) as unknown as NonNullable<Parameters<typeof buildApp>[0]>["createKiteMarket"];
+  return { createKite, createKiteMarket };
+}
+
+describe("Kite session health (fake Zerodha)", () => {
+  let dir: string;
+  let z: FakeZerodha;
+  const apps: Array<Awaited<ReturnType<typeof buildApp>>> = [];
+  const start = async () => {
+    const a = await buildApp({ config: loadConfig({ BUDDY_DATA_DIR: dir, KITE_API_KEY: "key123", KITE_API_SECRET: "sec456" } as NodeJS.ProcessEnv), tickMs: 0, whisperHealth: false, ...fakeZerodha(z) });
+    apps.push(a); return a;
+  };
+  const health = async (a: Awaited<ReturnType<typeof buildApp>>) => (await a.app.inject({ url: "/api/health" })).json();
+  const logIn = async (a: Awaited<ReturnType<typeof buildApp>>) => {
+    const r = await a.app.inject({ url: "/api/kite/login" });
+    const state = new URLSearchParams(new URL(r.headers.location as string).searchParams.get("redirect_params") ?? "").get("state") ?? "";
+    return a.app.inject({ url: `/api/kite/callback?${new URLSearchParams({ request_token: "rt", status: "success", state })}` });
+  };
+
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "buddy-kite-health-")); z = { revoked: [], profileCalls: 0, tokenValid: () => true }; });
+  afterEach(async () => { vi.useRealTimers(); for (const a of apps.splice(0)) await a.app.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  it("checks the token with Zerodha at login and shows which account is connected", async () => {
+    const a = await start();
+    expect((await logIn(a)).statusCode).toBe(200); // PR #10: a page that closes the login window
+    const h = await health(a);
+    expect(h.kite).toBe("connected");
+    expect(h.kiteAccount).toEqual({ userId: "AB1234", userName: "Test Trader" });
+    expect(z.profileCalls).toBe(1);
+  });
+
+  it("a token Zerodha rejects at login is never saved", async () => {
+    z.tokenValid = () => false;
+    const a = await start();
+    expect((await logIn(a)).statusCode).toBe(400);
+    expect((await health(a)).kite).toBe("login required");
+    await a.app.close(); apps.length = 0;
+    z.tokenValid = () => true; z.profileCalls = 0;
+    const b = await start();
+    expect((await health(b)).kite).toBe("login required");
+    expect(z.profileCalls).toBe(0); // nothing stored to resume
+  });
+
+  it("resumes today's session after a restart, re-checking it with Zerodha", async () => {
+    await logIn(await start());
+    await apps[0]!.app.close(); apps.length = 0;
+    const b = await start();
+    expect((await health(b)).kite).toBe("connected");
+    expect(z.profileCalls).toBe(2);
+  });
+
+  it("a token revoked elsewhere is caught at start-up and forgotten", async () => {
+    await logIn(await start());
+    await apps[0]!.app.close(); apps.length = 0;
+    z.tokenValid = () => false; // e.g. logged in again from another app with the same API key
+    const b = await start();
+    expect((await health(b)).kite).toBe("login required");
+    await b.app.close(); apps.length = 0;
+    z.tokenValid = () => true; z.profileCalls = 0;
+    const c = await start();
+    expect((await health(c)).kite).toBe("login required");
+    expect(z.profileCalls).toBe(0); // the dead token was deleted
+  });
+
+  it("logging out revokes the token at Zerodha and goes back to paper", async () => {
+    const a = await start();
+    await logIn(a);
+    const r = await a.app.inject({ method: "POST", url: "/api/kite/logout" });
+    expect(r.json()).toEqual({ kite: "login required" });
+    expect(z.revoked).toEqual(["tok-1"]);
+    const h = await health(a);
+    expect(h.mode).toBe("PAPER");
+    expect(h.kiteAccount).toBeUndefined();
+  });
+
+  it("the session ends by itself at 06:00 IST", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.setSystemTime(new Date("2026-12-08T10:00:00+05:30"));
+    const a = await start();
+    await logIn(a);
+    expect((await health(a)).kite).toBe("connected");
+    await vi.advanceTimersByTimeAsync(20 * 3600_000 - 60_000); // 05:59 IST next morning: still valid
+    expect((await health(a)).kite).toBe("connected");
+    await vi.advanceTimersByTimeAsync(2 * 60_000); // 06:01 IST
+    expect((await health(a)).kite).toBe("login required");
+  });
+});

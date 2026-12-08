@@ -330,6 +330,7 @@ export function BrokersPanel() {
               <Typography variant="subtitle1">{b.name}</Typography>
               {conn && <Tag tone={health?.kite === "connected" ? "ok" : "warn"}>{health?.kite === "connected" ? "Connected" : conn.status === "credentials_saved" || health?.kite === "login required" ? "Login needed" : conn.status}</Tag>}
               {conn?.apiKey && <EntityText value={conn.apiKey} muted />}
+              {b.id === "kite" && health?.kiteAccount && <EntityText value={health.kiteAccount.userId} />}
             </Box>
             <Typography variant="body2" color="text.secondary">Saved to your account, encrypted. {b.sessionNote}</Typography>
             {b.fields.map((fl) => (
@@ -342,7 +343,9 @@ export function BrokersPanel() {
                 const body = Object.fromEntries(b.fields.map((fl) => [fl.key, (form[`${b.id}.${fl.key}`] ?? "").trim()]).filter(([, v]) => v));
                 void api(`/api/account/brokers/${b.id}`, body).then(() => { setForm({}); setMsg({ ok: true, text: "Saved to your account." }); load(); }).catch((e: Error) => setMsg({ ok: false, text: e.message }));
               }}>Save</Button>
-              {b.id === "kite" && conn && <Button variant="outlined" onClick={openKiteLogin}>Log in to Zerodha</Button>}
+              {b.id === "kite" && conn && (health?.kite === "connected"
+                ? <Button variant="outlined" onClick={() => void api("/api/kite/logout", {}).then(() => setMsg({ ok: true, text: "Logged out of Zerodha. Today's session was revoked." })).catch((e: Error) => setMsg({ ok: false, text: e.message }))}>Log out of Zerodha</Button>
+                : <Button variant="outlined" onClick={openKiteLogin}>Log in to Zerodha</Button>)}
               {conn && <Button color="error" onClick={() => void api(`/api/account/brokers/${conn.id}/delete`, {}).then(() => { setMsg({ ok: true, text: "Disconnected and removed from your account." }); load(); }).catch((e: Error) => setMsg({ ok: false, text: e.message }))}>Remove</Button>}
             </Box>
             {b.id === "kite" && <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}>
