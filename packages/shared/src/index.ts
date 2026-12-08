@@ -191,8 +191,12 @@ export interface OrderCard {
 
 /** The signed-in Buddy account (desktop app). "disabled" = no accounts service configured: single local user. */
 export interface AccountUser { id: string; email: string; emailVerified: boolean; username: string | null; name: string }
-/** `reconnecting`: a saved login exists but the account service didn't answer yet (e.g. waking up); Buddy keeps retrying. */
-export type AccountState = { status: "disabled" } | { status: "signed_out"; reconnecting?: boolean } | { status: "signed_in"; user: AccountUser };
+/**
+ * `reconnecting`: a saved login exists but the account service didn't answer yet (e.g. waking up); Buddy keeps retrying.
+ * `syncing`: signed in from this device's saved copy while the account service confirms the login (paper only until then).
+ * `ended`: why the last session ended (shown once on the login screen).
+ */
+export type AccountState = { status: "disabled" } | { status: "signed_out"; reconnecting?: boolean; ended?: string } | { status: "signed_in"; user: AccountUser; syncing?: boolean };
 
 /** How long a command took: speech-to-text, and from hearing it to Buddy's answer (order placed, if any). */
 export interface Timing { sttMs?: number; stt?: "cloud" | "local"; totalMs: number }

@@ -3,13 +3,11 @@ import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { bearer } from "better-auth/plugins/bearer";
 import { username } from "better-auth/plugins/username";
 import { oneTimeToken } from "better-auth/plugins/one-time-token";
+import { emailOTP } from "better-auth/plugins/email-otp";
 import { hash as argon2Hash, verify as argon2Verify } from "@node-rs/argon2";
 import { authSchema, type Db } from "@buddy/db";
 import type { AccountsConfig } from "./config.js";
-import { resetPassword, verifyEmail, type Mailer } from "./mailer.js";
-
-/** Points an email link's after-click page at `page`. */
-const landOn = (link: string, page: string) => { const u = new URL(link); u.searchParams.set("callbackURL", page); return u.toString(); };
+import { resetCode, verifyCode, type Mailer } from "./mailer.js";
 
 export const USERNAME_RE = /^[a-z0-9_]{3,30}$/;
 const DAY = 24 * 3600;
@@ -36,14 +34,11 @@ export function createAuth(db: Db, cfg: AccountsConfig, mailer: Mailer, opts: { 
         hash: (password) => argon2Hash(password, { algorithm: 2 /* Argon2id */ }),
         verify: ({ hash, password }) => argon2Verify(hash, password),
       },
-      // The link always lands on Buddy's own reset page, whatever the request asked for.
-      sendResetPassword: async ({ user, url }) => { await mailer.send(resetPassword(user.email, landOn(url, `${cfg.ACCOUNTS_PUBLIC_URL}/reset-password`))); },
+      // No reset links: a forgotten password is reset in the app with an emailed code (emailOTP below).
     },
     emailVerification: {
-      sendOnSignUp: true,
-      autoSignInAfterVerification: true,
-      expiresIn: DAY,
-      sendVerificationEmail: async ({ user, url }) => { await mailer.send(verifyEmail(user.email, landOn(url, `${cfg.ACCOUNTS_PUBLIC_URL}/verified`))); },
+      sendOnSignUp: true, // sends a 6-digit code (emailOTP overrides the link), typed into the app
+      autoSignInAfterVerification: true, // the right code returns a session: no second login
     },
     session: { expiresIn: 30 * DAY, updateAge: DAY }, // 30-day rolling
     account: { accountLinking: { enabled: true, trustedProviders: ["google"] } },
@@ -58,13 +53,30 @@ export function createAuth(db: Db, cfg: AccountsConfig, mailer: Mailer, opts: { 
         "/sign-in/username": { window: 900, max: 5 },
         "/sign-up/email": { window: 3600, max: 10 },
         "/send-verification-email": { window: 3600, max: 3 },
-        "/request-password-reset": { window: 3600, max: 3 },
+        "/email-otp/send-verification-otp": { window: 3600, max: 5 },
+        "/email-otp/request-password-reset": { window: 3600, max: 5 },
+        "/email-otp/verify-email": { window: 900, max: 10 },
+        "/email-otp/reset-password": { window: 900, max: 10 },
       },
     },
     plugins: [
       username({ minUsernameLength: 3, maxUsernameLength: 30, usernameValidator: (u) => USERNAME_RE.test(u) }),
       bearer(), // the desktop app sends its session token as "Authorization: Bearer …"
       oneTimeToken({ expiresIn: 3 }), // minutes; hands a Google sign-in from the browser back to the app
+      // Email verification and password reset by 6-digit code, typed into the app (no links, no browser pages).
+      // Codes are stored hashed, live 10 minutes and allow 5 tries; a new one replaces the old.
+      emailOTP({
+        otpLength: 6,
+        expiresIn: 600,
+        allowedAttempts: 5,
+        storeOTP: "hashed",
+        overrideDefaultEmailVerification: true,
+        disableSignUp: true, // codes never create accounts: sign-up needs a username and password
+        sendVerificationOTP: async ({ email, otp, type }) => {
+          if (type === "email-verification") await mailer.send(verifyCode(email, otp));
+          else if (type === "forget-password") await mailer.send(resetCode(email, otp));
+        },
+      }),
     ],
   });
 }

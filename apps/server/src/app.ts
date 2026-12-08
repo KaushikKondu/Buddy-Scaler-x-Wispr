@@ -19,7 +19,7 @@ import { CloudWhisper } from "./speech/cloud.js";
 import { ClaudeFallback } from "./nlu/claude.js";
 import { Conversation } from "./conversation.js";
 import { registerLocalAuth, type LocalAuth } from "./local-auth.js";
-import { AccountError, AccountLink, type TokenStore } from "./account.js";
+import { AccountError, AccountLink, type AccountData, type BrokerConnectionView, type TokenStore } from "./account.js";
 
 import { DEMO_RISK } from "@buddy/risk";
 export { DEMO_RISK };
@@ -56,19 +56,30 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   if (opts.localAuth) registerLocalAuth(app, opts.localAuth);
 
   // ---- state ----
+  const SYNCING = "Buddy is still confirming your login with the account server. Live trading unlocks as soon as it answers; paper trading works now.";
   // Accounts: with ACCOUNTS_URL set, the signed-in user's settings, paper book and broker logins come from the
   // accounts backend. Without it Buddy is a single local user and keeps them in the data folder, as before.
-  const account = new AccountLink(cfg.ACCOUNTS_URL, opts.tokenStore ?? { get: () => secrets.get("ACCOUNT_TOKEN"), set: (t) => secrets.set("ACCOUNT_TOKEN", t) });
+  const account = new AccountLink(cfg.ACCOUNTS_URL, opts.tokenStore ?? { get: () => secrets.get("ACCOUNT_TOKEN"), set: (t) => secrets.set("ACCOUNT_TOKEN", t) }, fetch,
+    // This device's copy of the user's data (encrypted, no broker secrets): a saved login opens Buddy at once.
+    { get: () => secrets.get("ACCOUNT_CACHE"), set: (v) => secrets.set("ACCOUNT_CACHE", v) });
   const localSettings = () => { try { return existsSync(settingsFile) ? JSON.parse(readFileSync(settingsFile, "utf8")) : { risk: null }; } catch { return { risk: null }; } };
   let settings: { risk: RiskSettings | null; prefs?: TradingPrefs } = account.enabled ? { risk: null } : localSettings();
   let killSwitch = false;
+  // While the account service hasn't confirmed a saved login yet (`syncing`), changes are kept on this device and
+  // sent once it has: these flags say which local copies are newer than the service's.
+  let settingsChangedWhileSyncing = false;
+  let paperChangedWhileSyncing = false;
   const saveSettings = () => {
-    if (account.signedIn) void account.putSettings({ risk: settings.risk, prefs: settings.prefs ?? {}, killSwitch }).catch((e) => app.log.warn({ err: (e as Error).message }, "Couldn't save settings to the account"));
-    else if (!account.enabled) writeFileSync(settingsFile, JSON.stringify(settings, null, 2));
+    if (account.signedIn) {
+      if (!account.confirmed) settingsChangedWhileSyncing = true;
+      else void account.putSettings({ risk: settings.risk, prefs: settings.prefs ?? {}, killSwitch }).catch((e) => app.log.warn({ err: (e as Error).message }, "Couldn't save settings to the account"));
+      cacheAccount();
+    } else if (!account.enabled) writeFileSync(settingsFile, JSON.stringify(settings, null, 2));
   };
   let mode: "PAPER" | "LIVE" = "PAPER";
   /** The signed-in user's broker login (from the accounts backend), held in memory only. */
   let brokerCreds: { id: string; apiKey?: string; apiSecret?: string; staticIps: string[] } | null = null;
+  let brokerList: BrokerConnectionView[] = [];
   const kiteKey = () => (account.enabled ? brokerCreds?.apiKey : cfg.KITE_API_KEY ?? secrets.get("KITE_API_KEY"));
   const kiteSecret = () => (account.enabled ? brokerCreds?.apiSecret : cfg.KITE_API_SECRET ?? secrets.get("KITE_API_SECRET"));
   /** Today's Kite token is stored per user on this device only. */
@@ -239,8 +250,12 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   paper.onChange(() => {
     gen++; void refresh().catch(() => undefined);
     if (importingPaper || !account.signedIn) return;
+    if (!account.confirmed) paperChangedWhileSyncing = true;
     clearTimeout(paperTimer);
-    paperTimer = setTimeout(() => { void account.putPaper(paper.exportBook()).catch((e) => app.log.warn({ err: (e as Error).message }, "Couldn't save paper trades")); }, 800);
+    paperTimer = setTimeout(() => {
+      cacheAccount();
+      if (account.confirmed) void account.putPaper(paper.exportBook()).catch((e) => app.log.warn({ err: (e as Error).message }, "Couldn't save paper trades"));
+    }, 800);
   });
   demo.onTick((s, p) => { if (market === demo) paper.onTick(s, p); });
 
@@ -254,6 +269,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     liveGate: async () => {
       if (mode !== "LIVE") return null;
       if (!cfg.ALLOW_LIVE) return "Live trading isn't available in this version of Buddy.";
+      if (account.enabled && !account.confirmed) return SYNCING;
       if (kiteState !== "connected" || !kiteBroker) return "Kite is not connected. Please log in to Zerodha.";
       // Static IP is optional: checked only when you've added one (Zerodha itself rejects orders from other IPs).
       const ip = await ipGuard.check(); // cached for a minute and refreshed in the background, so it adds no latency
@@ -265,27 +281,40 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   onOrders = (orders) => conversation.observeOrders(orders);
 
   // ---- account: load and clear the signed-in user's data ----
+  const credsFrom = (k: AccountData["kite"]) => (k ? { id: k.id, apiKey: k.apiKey, apiSecret: k.apiSecret, staticIps: Array.isArray(k.staticIps) ? k.staticIps : [] } : null);
   async function loadBrokerCreds() {
     brokerCreds = null;
     if (!account.signedIn) return;
     const conns = await account.brokers().catch(() => []);
+    brokerList = conns;
     const kite = conns.find((c) => c.broker === "kite");
-    if (!kite) return;
+    if (!kite) { cacheAccount(); return; }
     const c = await account.brokerCredentials(kite.id).catch(() => null);
     if (!c) return;
-    brokerCreds = { id: kite.id, apiKey: c.apiKey as string | undefined, apiSecret: c.apiSecret as string | undefined, staticIps: Array.isArray(c.staticIps) ? (c.staticIps as string[]) : [] };
+    brokerCreds = credsFrom({ ...(c as object), id: kite.id } as AccountData["kite"]);
+    cacheAccount();
   }
   function applyStaticIps() { ipGuard.setRegistered(brokerCreds?.staticIps.length ? brokerCreds.staticIps : cfg.staticIps); }
-  async function loadUser() {
-    const s = await account.getSettings();
-    settings = { risk: s.risk, prefs: s.prefs ?? {} };
-    killSwitch = !!s.killSwitch;
+  /** Keeps this device's copy of the signed-in user's data current (broker secrets are left out by the link). */
+  function cacheAccount() {
+    if (!account.signedIn) return;
+    account.saveCache({ settings: { risk: settings.risk, prefs: settings.prefs ?? {}, killSwitch }, paper: paper.exportBook(), brokers: brokerList, kite: brokerCreds });
+  }
+  /**
+   * Puts the user's data in place: from a login (fresh from the service) or from this device's copy at start-up.
+   * Today's Kite session is checked with Zerodha in the background, so logging in never waits on it.
+   */
+  function loadUser(data: AccountData) {
+    settings = { risk: data.settings.risk, prefs: data.settings.prefs ?? {} };
+    killSwitch = !!data.settings.killSwitch;
     importingPaper = true;
-    try { paper.importBook(await account.getPaper()); } finally { importingPaper = false; }
-    await loadBrokerCreds();
+    try { paper.importBook(data.paper); } finally { importingPaper = false; }
+    brokerList = data.brokers ?? [];
+    brokerCreds = credsFrom(data.kite);
+    settingsChangedWhileSyncing = false; paperChangedWhileSyncing = false;
     applyStaticIps();
     disconnectKite();
-    await resumeKite();
+    void resumeKite().then(async () => send({ type: "health", health: await health() })).catch(() => undefined);
   }
   function clearUser() {
     settings = { risk: null };
@@ -293,34 +322,78 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     importingPaper = true;
     try { paper.reset(); } finally { importingPaper = false; }
     brokerCreds = null;
+    brokerList = [];
+    settingsChangedWhileSyncing = false; paperChangedWhileSyncing = false;
     applyStaticIps();
     disconnectKite();
     conversation.cancelButton();
   }
   async function accountChanged() {
-    if (account.signedIn) await loadUser().catch((e) => app.log.warn({ err: (e as Error).message }, "Couldn't load the account's data"));
-    else clearUser();
+    if (account.signedIn) {
+      const data = account.takeData();
+      if (data) { try { loadUser(data); } catch (e) { app.log.warn({ err: (e as Error).message }, "Couldn't load the account's data"); } }
+    } else clearUser();
     gen++;
     send({ type: "account", account: account.state() });
     send({ type: "health", health: await health() });
     await refresh().catch(() => undefined);
   }
-  // Restore the saved login. The hosted account service may be asleep (about a minute to wake), so the window isn't
-  // held up: after 4 s Buddy starts on the login screen marked "reconnecting" and keeps retrying in the background.
+  account.onEnded = () => { clearTimeout(resumeTimer); void accountChanged(); };
+
+  /**
+   * The service has confirmed a login that started from this device's copy. Whatever changed here meanwhile is
+   * sent up; the rest comes from the service (it may have changed on another device). The Kite login (with its
+   * secret, which the copy never holds) comes from the service.
+   */
+  function confirmed() {
+    const fresh = account.takeData();
+    if (!fresh) return;
+    if (settingsChangedWhileSyncing) void account.putSettings({ risk: settings.risk, prefs: settings.prefs ?? {}, killSwitch }).catch(() => undefined);
+    else { settings = { risk: fresh.settings.risk, prefs: fresh.settings.prefs ?? {} }; killSwitch = !!fresh.settings.killSwitch; }
+    if (paperChangedWhileSyncing) void account.putPaper(paper.exportBook()).catch(() => undefined);
+    else { importingPaper = true; try { paper.importBook(fresh.paper); } finally { importingPaper = false; } }
+    settingsChangedWhileSyncing = false; paperChangedWhileSyncing = false;
+    const sameKite = brokerCreds?.id === fresh.kite?.id && brokerCreds?.apiKey === fresh.kite?.apiKey;
+    brokerList = fresh.brokers ?? [];
+    brokerCreds = credsFrom(fresh.kite);
+    applyStaticIps();
+    cacheAccount();
+    if (!sameKite) { disconnectKite(); void resumeKite().catch(() => undefined); }
+    if (kiteState === "not configured" && kiteKey()) kiteState = "login required";
+  }
+
+  // Start-up with a saved login: Buddy opens at once from this device's copy (paper only, `syncing`) while the
+  // account service (asleep for up to ~30 s on the free plan) confirms the login in the background. Without a
+  // copy it waits up to 4 s, then shows the login screen marked "reconnecting" and keeps trying.
   let resumeTimer: NodeJS.Timeout | undefined;
   let closed = false;
   const resumeLoop = async (attempt = 0): Promise<void> => {
-    if (closed || account.signedIn) return; // closed, or the user already logged in by hand
+    if (closed) return;
+    const fromCopy = account.signedIn && !account.confirmed;
+    if (account.signedIn && !fromCopy) return; // the user already logged in by hand
     await account.resume();
     if (closed) return;
-    if (account.signedIn) { await accountChanged(); return; }
-    if (account.reconnecting && attempt < 36) { resumeTimer = setTimeout(() => void resumeLoop(attempt + 1), 5000); return; } // ~3 min
+    if (account.signedIn && account.confirmed) {
+      if (fromCopy) { confirmed(); gen++; send({ type: "account", account: account.state() }); send({ type: "health", health: await health() }); await refresh().catch(() => undefined); }
+      else await accountChanged();
+      return;
+    }
+    if (!account.signedIn && fromCopy) return; // the session ended: onEnded has already gone back to the login screen
+    // Unreachable: keep trying, every 5 s for ~3 min, then every 30 s while running from the copy.
+    if (account.reconnecting && (attempt < 36 || fromCopy)) { resumeTimer = setTimeout(() => void resumeLoop(attempt + 1), attempt < 36 ? 5000 : 30_000); resumeTimer.unref?.(); return; }
     if (account.reconnecting) { account.reconnecting = false; } // give up: the user can log in by hand
     send({ type: "account", account: account.state() });
   };
   if (account.enabled) {
-    const first = resumeLoop();
-    await Promise.race([first, new Promise((r) => setTimeout(r, 4000).unref())]);
+    const copy = account.restoreCached();
+    if (copy) {
+      loadUser(copy);
+      void resumeLoop();
+    } else {
+      account.wake(); // nothing saved: wake the service now, so it's up by the time the trader has typed
+      const first = resumeLoop();
+      await Promise.race([first, new Promise((r) => setTimeout(r, 4000).unref())]);
+    }
   }
   const auditTimer = setInterval(() => { void account.flushAudit(); }, 3000);
   /** Trading needs a signed-in user when accounts are on. */
@@ -393,8 +466,15 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   app.post("/api/account/login", accountRoute((b) => account.logIn(b.login ?? "", b.password ?? "")));
   app.post("/api/account/logout", accountRoute(() => account.logOut()));
   app.post("/api/account/refresh", accountRoute(async () => { await account.refreshUser(); }));
+  app.post("/api/account/verify", accountRoute((b) => account.verifyEmail(b.email ?? "", b.code ?? "")));
   app.post("/api/account/resend", accountRoute(async (b) => { await account.resendVerification(b.email ?? ""); return { ok: true }; }, false));
   app.post("/api/account/forgot", accountRoute(async (b) => { await account.forgotPassword(b.email ?? ""); return { ok: true }; }, false));
+  app.post("/api/account/reset", accountRoute(async (b) => { await account.resetPassword(b.email ?? "", b.code ?? "", b.password ?? ""); return { ok: true }; }, false));
+  app.post("/api/account/password", accountRoute(async (b) => {
+    if ((b.next ?? "").length < 10) throw new AccountError(400, "Your new password needs at least 10 characters.");
+    await account.changePassword(b.current ?? "", b.next ?? "");
+    return { ok: true };
+  }, false));
   app.post("/api/account/username", accountRoute((b) => account.setUsername(b.username ?? "")));
   app.post("/api/account/google", async () => {
     const url = account.googleUrl();
@@ -465,6 +545,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     if (req.body?.mode !== "LIVE") return reply.code(400).send({ error: "mode must be PAPER or LIVE" });
     if (req.body.confirm !== "GO LIVE") return reply.code(400).send({ error: "Type GO LIVE to confirm." });
     if (!cfg.ALLOW_LIVE) return reply.code(403).send({ error: "Live trading isn't available in this version of Buddy. Use the Buddy desktop app to trade live." });
+    if (account.enabled && !account.confirmed) return reply.code(403).send({ error: SYNCING });
     if (kiteState !== "connected") return reply.code(403).send({ error: "Connect Zerodha first (Settings → Connections)." });
     if (!settings.risk) return reply.code(403).send({ error: "Set your risk limits first (Settings → Risk limits)." });
     const ip = await ipGuard.check(true);
@@ -499,6 +580,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
 
   app.get("/api/kite/login", async (_req, reply) => {
     const key = kiteKey();
+    if (account.enabled && !account.confirmed) return reply.code(409).type("text/html").send(`<!DOCTYPE html><meta charset="utf-8"><title>Buddy</title><body style="background:#060708;color:#e9e1cc;font:16px system-ui;padding:2rem">${SYNCING} Close this window and try again in a moment.</body>`);
     if (!key) return reply.code(400).send({ error: "Kite API key not set." });
     return reply.redirect(kiteLoginUrl(key, kiteLogin.start()));
   });
