@@ -60,11 +60,11 @@ export async function buildAccountsApp(opts: AccountsAppOptions = {}): Promise<A
     const s = await auth.api.getSession({ headers: headersOf(req) });
     return (s?.user as SessionUser | undefined) ?? null;
   }
-  /** Every /api/me route: a signed-in user, optionally with a verified email. */
-  const requireUser = (verified = false) => async (req: FastifyRequest, reply: FastifyReply) => {
+  /** Every /api/me route: a signed-in user with a verified email (sessions only exist after verification). */
+  const requireUser = () => async (req: FastifyRequest, reply: FastifyReply) => {
     const u = await currentUser(req);
     if (!u) return reply.code(401).send({ error: "not_signed_in", message: "Please log in." });
-    if (verified && !u.emailVerified) return reply.code(403).send({ error: "verify_email", message: "Verify your email first. Check your inbox for the link." });
+    if (!u.emailVerified) return reply.code(403).send({ error: "verify_email", message: "Verify your email first. Check your inbox for the link." });
     (req as FastifyRequest & { user: SessionUser }).user = u;
   };
   const me = (req: FastifyRequest) => (req as FastifyRequest & { user: SessionUser }).user;
@@ -82,7 +82,7 @@ export async function buildAccountsApp(opts: AccountsAppOptions = {}): Promise<A
 
   // ---------- health ----------
   app.get("/api/health", async () => ({
-    server: "ok", database: kind, email: mailer.mode === "smtp" ? "smtp" : "printed to log (SMTP not set)",
+    server: "ok", database: kind, email: mailer.mode === "brevo" ? "brevo" : "printed to log (BREVO_API_KEY not set)",
     google: cfg.GOOGLE_CLIENT_ID && cfg.GOOGLE_CLIENT_SECRET ? "ready" : "key not set",
   }));
 
@@ -97,9 +97,27 @@ export async function buildAccountsApp(opts: AccountsAppOptions = {}): Promise<A
     const path = login.includes("@") ? "/api/auth/sign-in/email" : "/api/auth/sign-in/username";
     const body = login.includes("@") ? { email: login.trim().toLowerCase(), password } : { username: login.trim().toLowerCase(), password };
     const res = await authFetch(req, path, body, "POST");
-    // One message for every failure, so the answer never reveals whether an account exists.
+    // Right password, email not verified yet (Better Auth checks the password first): say so, with the address,
+    // so the app can show "check your inbox" and offer to resend. Safe: only someone with the password gets here.
+    if (res.status === 403) {
+      const data = (await res.clone().json().catch(() => ({}))) as { code?: string };
+      if (data.code === "EMAIL_NOT_VERIFIED") {
+        const email = "email" in body ? body.email
+          : (await db.select({ email: user.email }).from(user).where(eq(user.username, body.username)).limit(1))[0]?.email;
+        return reply.code(403).send({ error: "verify_email", message: "Verify your email to continue. We sent a link to your inbox.", email });
+      }
+    }
+    // One message for every other failure, so the answer never reveals whether an account exists.
     if (res.status === 401 || res.status === 400 || res.status === 403) return reply.code(401).send({ error: "invalid_login", message: "Wrong username, email or password." });
     return forward(reply, res);
+  });
+
+  /** Sends a fresh verification link. Always answers ok, so it never reveals whether an account exists. */
+  app.post("/api/resend-verification", async (req, reply) => {
+    const b = z.object({ email: z.string().email().max(200) }).safeParse(req.body);
+    if (!b.success) return reply.code(400).send({ error: "invalid", message: "Enter a valid email." });
+    await authFetch(req, "/api/auth/send-verification-email", { email: b.data.email.trim().toLowerCase() }, "POST").catch(() => undefined);
+    return { ok: true };
   });
 
   // ---------- Google sign-in for the desktop app ----------
@@ -131,7 +149,7 @@ export async function buildAccountsApp(opts: AccountsAppOptions = {}): Promise<A
     const err = (req.query as { error?: string }).error;
     return reply.type("text/html").send(err
       ? page("This link has expired", "Open Buddy and choose “Resend email” to get a new link.")
-      : page("Email verified", "You're all set. Go back to Buddy to start trading."));
+      : page("Email verified", "You're all set. Go back to Buddy and continue: it signs you in."));
   });
   app.get("/reset-password", async (req, reply) => {
     const { token, error } = req.query as { token?: string; error?: string };
@@ -188,7 +206,7 @@ export async function buildAccountsApp(opts: AccountsAppOptions = {}): Promise<A
     return { orders: orders.map(({ userId: _u, ...o }) => o), positions: positions.map(({ userId: _u, ...p }) => p) };
   });
   /** The app sends its whole paper book after each change; it replaces what is stored. */
-  app.put("/api/me/paper", { preHandler: requireUser(true) }, async (req, reply) => {
+  app.put("/api/me/paper", { preHandler: requireUser() }, async (req, reply) => {
     const b = z.object({ orders: z.array(paperOrder).max(1000), positions: z.array(paperPosition).max(500) }).safeParse(req.body);
     if (!b.success) return reply.code(400).send({ error: "invalid", issues: b.error.issues });
     const userId = me(req).id;
@@ -225,7 +243,7 @@ export async function buildAccountsApp(opts: AccountsAppOptions = {}): Promise<A
     return rows.map(view);
   });
   /** Adds or updates a broker login. Secret fields are encrypted; the response never contains them. */
-  app.put("/api/me/brokers/:broker", { preHandler: requireUser(true) }, async (req, reply) => {
+  app.put("/api/me/brokers/:broker", { preHandler: requireUser() }, async (req, reply) => {
     const info = BROKERS[(req.params as { broker: string }).broker];
     if (!info) return reply.code(404).send({ error: "unknown_broker" });
     const body = (req.body ?? {}) as Record<string, unknown>;
@@ -258,7 +276,7 @@ export async function buildAccountsApp(opts: AccountsAppOptions = {}): Promise<A
     return view(saved!);
   });
   /** Only the signed-in owner's app gets the decrypted credentials, to log in to the broker from their own Mac. */
-  app.get("/api/me/brokers/:id/credentials", { preHandler: requireUser(true) }, async (req, reply) => {
+  app.get("/api/me/brokers/:id/credentials", { preHandler: requireUser() }, async (req, reply) => {
     const userId = me(req).id;
     const [c] = await db.select().from(brokerConnections).where(and(eq(brokerConnections.id, (req.params as { id: string }).id), eq(brokerConnections.userId, userId)));
     if (!c) return reply.code(404).send({ error: "not_found" });

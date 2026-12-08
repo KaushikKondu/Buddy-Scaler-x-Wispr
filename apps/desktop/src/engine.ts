@@ -45,6 +45,8 @@ function keychainStore(initial: string | undefined): TokenStore | undefined {
 async function main() {
   const cfg = loadConfig(process.env);
   if (cfg.HOST !== "127.0.0.1") throw new Error(`Desktop engine must bind 127.0.0.1, got ${cfg.HOST}`);
+  // Inside the app, login is mandatory: never start without an account service (main.ts always passes one).
+  if (parent && !cfg.ACCOUNTS_URL) throw new Error("ACCOUNTS_URL missing: the desktop app requires an account service");
   const { token, accountToken } = await receiveToken();
   const { app, completeGoogle } = await buildApp({
     config: cfg,

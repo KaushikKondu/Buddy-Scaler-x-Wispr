@@ -112,3 +112,23 @@ describe("the per-launch secret", () => {
     expect(e.PATH).toBe("/bin");
   });
 });
+
+describe("Zerodha login window", () => {
+  let d: string;
+  let c: Awaited<ReturnType<typeof buildApp>>;
+  beforeEach(async () => {
+    d = mkdtempSync(join(tmpdir(), "buddy-kite-"));
+    c = await buildApp({ config: loadConfig({ BUDDY_DATA_DIR: d } as NodeJS.ProcessEnv), tickMs: 0, whisperHealth: false, localAuth: { token: TOKEN, origin: ORIGIN } });
+    await c.app.ready();
+  });
+  afterEach(async () => { await c.app.close(); rmSync(d, { recursive: true, force: true }); });
+
+  it("the callback answers with a page that closes the login window (cancelled or missing keys explained)", async () => {
+    const cancelled = await c.app.inject({ url: "/api/kite/callback?status=cancelled", headers: OURS });
+    expect(cancelled.statusCode).toBe(400);
+    expect(cancelled.body).toContain("Zerodha login failed");
+    expect(cancelled.body).toContain("window.close()");
+    const noKeys = await c.app.inject({ url: "/api/kite/callback?status=success&request_token=abc", headers: OURS });
+    expect(noKeys.body).toContain("Settings → Connections");
+  });
+});

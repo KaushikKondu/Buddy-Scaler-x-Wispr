@@ -10,7 +10,7 @@ export interface BrokerConnectionView { id: string; broker: string; label: strin
 export interface UserSettings { risk: RiskSettings | null; prefs: TradingPrefs; killSwitch: boolean }
 
 export class AccountError extends Error {
-  constructor(public status: number, message: string, public code?: string) { super(message); }
+  constructor(public status: number, message: string, public code?: string, public email?: string) { super(message); }
 }
 
 export class AccountLink {
@@ -20,12 +20,16 @@ export class AccountLink {
 
   constructor(readonly baseUrl: string | undefined, private tokens: TokenStore, private fetchImpl: typeof fetch = fetch) {}
 
+  /** A saved login couldn't be checked because the service was unreachable; resume() is being retried. */
+  reconnecting = false;
+
   get enabled() { return !!this.baseUrl; }
   get signedIn() { return !!this.user; }
   get current() { return this.user; }
   state(): AccountState {
     if (!this.enabled) return { status: "disabled" };
-    return this.user ? { status: "signed_in", user: this.user } : { status: "signed_out" };
+    if (this.user) return { status: "signed_in", user: this.user };
+    return this.reconnecting ? { status: "signed_out", reconnecting: true } : { status: "signed_out" };
   }
 
   private async call<T>(path: string, init: { method?: string; body?: unknown; auth?: boolean } = {}): Promise<T> {
@@ -43,16 +47,27 @@ export class AccountLink {
     const text = await res.text();
     const data = text ? (() => { try { return JSON.parse(text); } catch { return { message: text }; } })() : {};
     if (!res.ok) {
-      if (res.status === 401 && init.auth !== false && path.startsWith("/api/me")) { this.user = null; this.tokens.set(undefined); }
-      throw new AccountError(res.status, friendly(data, res.status), (data as { code?: string; error?: string }).code ?? (data as { error?: string }).error);
+      // Session ended, or (older accounts) a session whose email was never verified: back to the login screen.
+      const ended = res.status === 401 || (res.status === 403 && (data as { error?: string }).error === "verify_email");
+      if (ended && init.auth !== false && path.startsWith("/api/me")) { this.user = null; this.tokens.set(undefined); }
+      const d = data as { code?: string; error?: string; email?: string };
+      throw new AccountError(res.status, friendly(data, res.status), d.code ?? d.error, typeof d.email === "string" ? d.email : undefined);
     }
     return data as T;
   }
 
   /** Restores the saved session at start-up. */
+  /**
+   * Restores the saved session. A 401 means it ended (token dropped). Anything else (offline, service asleep)
+   * keeps the token and marks the account `reconnecting`, so the caller can retry instead of logging the user out.
+   */
   async resume(): Promise<AccountState> {
-    if (!this.enabled || !this.tokens.get()) return this.state();
-    try { await this.refreshUser(); } catch (e) { if ((e as AccountError).status === 401) this.tokens.set(undefined); }
+    if (!this.enabled || !this.tokens.get()) { this.reconnecting = false; return this.state(); }
+    try { await this.refreshUser(); this.reconnecting = false; } catch (e) {
+      const status = (e as AccountError).status;
+      if (status === 401 || status === 403) { this.tokens.set(undefined); this.reconnecting = false; }
+      else this.reconnecting = true;
+    }
     return this.state();
   }
 
@@ -61,15 +76,25 @@ export class AccountLink {
     return this.user;
   }
 
+  /** The error for a login whose email isn't verified yet: the app stays on the login screen and shows "check your inbox". */
+  static verifyFirst(email: string) {
+    return new AccountError(403, `Verify your email to continue. We sent a link to ${email}.`, "verify_email", email);
+  }
+
   private async adopt(token: string | undefined) {
     if (!token) throw new AccountError(500, "The account service didn't return a session.");
     this.tokens.set(token);
     await this.refreshUser();
   }
 
-  async signUp(username: string, email: string, password: string) {
-    const r = await this.call<{ token?: string }>("/api/auth/sign-up/email", { body: { username: username.trim().toLowerCase(), email: email.trim().toLowerCase(), password, name: username.trim() }, auth: false });
-    await this.adopt(r.token);
+  /**
+   * Creates the account and sends the verification email. It does NOT sign in: there is no session until the
+   * email is verified, so the app stays on the login screen ("check your inbox") until then.
+   */
+  async signUp(username: string, email: string, password: string): Promise<{ verify: string }> {
+    const address = email.trim().toLowerCase();
+    await this.call("/api/auth/sign-up/email", { body: { username: username.trim().toLowerCase(), email: address, password, name: username.trim() }, auth: false });
+    return { verify: address };
   }
 
   async logIn(login: string, password: string) {
@@ -100,7 +125,8 @@ export class AccountLink {
     this.user = null;
   }
 
-  resendVerification() { return this.call("/api/auth/send-verification-email", { body: { email: this.user?.email } }); }
+  /** A new verification link, before login (the user has no session yet). */
+  resendVerification(email: string) { return this.call("/api/resend-verification", { body: { email: email.trim().toLowerCase() }, auth: false }); }
   forgotPassword(email: string) {
     return this.call("/api/auth/request-password-reset", { body: { email: email.trim().toLowerCase(), redirectTo: new URL("/reset-password", this.baseUrl).toString() }, auth: false });
   }

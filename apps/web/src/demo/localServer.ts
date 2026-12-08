@@ -86,7 +86,7 @@ export class LocalServer {
     switch (path) {
       case "/api/state": {
         const [positions, orders, margins] = await Promise.all([this.paper.positions(), this.paper.orders(), this.paper.margins()]);
-        return { health: this.health(), positions, orders, margins, risk: this.risk, demoRisk: DEMO_RISK, killSwitch: this.kill };
+        return { health: this.health(), positions, orders, margins, risk: this.risk, demoRisk: DEMO_RISK, killSwitch: this.kill, account: { status: "disabled" } };
       }
       case "/api/risk": {
         const r = body as RiskSettings;

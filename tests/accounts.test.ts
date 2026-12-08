@@ -84,19 +84,35 @@ describe("Google sign-in for the desktop app", () => {
 });
 
 describe("sign up, verify, log in", () => {
-  it("signs up with username, email and password and sends a verification email", async () => {
+  it("signs up and sends a verification email, but gives no session until the email is verified", async () => {
     const s = await signUp("karthik");
     expect(s.status).toBe(200);
-    expect(s.token).toBeTruthy();
+    expect(s.token).toBeFalsy();
     expect(ctx.mailer.outbox.at(-1)).toMatchObject({ to: "karthik@example.com", subject: /Verify your email/ });
-    const me = json(await ctx.app.inject({ url: "/api/me", headers: auth(s.token) }));
-    expect(me).toMatchObject({ username: "karthik", email: "karthik@example.com", emailVerified: false });
+  });
+  it("a login before verifying says so (with the address), and can resend the link", async () => {
+    await signUp("karthik");
+    for (const login of ["karthik", "karthik@example.com"]) {
+      const r = await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login, password: "correct horse battery" } });
+      expect(r.statusCode).toBe(403);
+      expect(json(r)).toMatchObject({ error: "verify_email", email: "karthik@example.com" });
+    }
+    // a wrong password still gets the generic answer, even for an unverified account
+    const bad = await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login: "karthik", password: "nope nope nope" } });
+    expect(bad.statusCode).toBe(401);
+    const before = ctx.mailer.outbox.length;
+    expect((await ctx.app.inject({ method: "POST", url: "/api/resend-verification", payload: { email: "karthik@example.com" } })).statusCode).toBe(200);
+    expect(ctx.mailer.outbox.length).toBe(before + 1);
+    // unknown address: same answer, nothing sent
+    expect((await ctx.app.inject({ method: "POST", url: "/api/resend-verification", payload: { email: "ghost@example.com" } })).statusCode).toBe(200);
+    expect(ctx.mailer.outbox.length).toBe(before + 1);
   });
   it("accepts sign-up and login from the desktop app's server (no Origin header) in production mode", async () => {
     const prev = process.env.NODE_ENV;
     process.env.NODE_ENV = "production";
     try {
       expect((await signUp("prod")).status).toBe(200);
+      await verify();
       const r = await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login: "prod", password: "correct horse battery" } });
       expect(r.statusCode).toBe(200);
     } finally { process.env.NODE_ENV = prev; }
@@ -105,18 +121,22 @@ describe("sign up, verify, log in", () => {
     expect((await signUp("Bad Name!")).status).toBe(400);
     expect((await ctx.app.inject({ method: "POST", url: "/api/auth/sign-up/email", payload: { email: "x@example.com", password: "short", name: "x", username: "xyz" } })).statusCode).toBe(400);
     await signUp("first", "same@example.com");
-    expect((await signUp("second", "same@example.com")).status).not.toBe(200);
+    // A second sign-up with a taken email looks the same (no hint that the address has an account) but creates nothing.
+    await signUp("second", "same@example.com");
+    expect((await ctx.db.query.user.findMany()).filter((u) => u.email === "same@example.com")).toHaveLength(1);
   });
   it("the email link verifies the address and lands on the 'Email verified' page", async () => {
-    const s = await signUp("karthik");
+    await signUp("karthik");
     const r = await verify();
     expect([200, 302]).toContain(r.statusCode);
     expect(r.headers.location ?? "").toMatch(/\/verified/);
-    expect(json(await ctx.app.inject({ url: "/api/me", headers: auth(s.token) })).emailVerified).toBe(true);
+    const login = await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login: "karthik", password: "correct horse battery" } });
+    expect(json(await ctx.app.inject({ url: "/api/me", headers: auth(json(login).token) })).emailVerified).toBe(true);
     expect((await ctx.app.inject({ url: "/verified" })).body).toMatch(/Email verified/);
   });
   it("logs in with username or email; a wrong password gets one generic message", async () => {
     await signUp("karthik");
+    await verify();
     for (const login of ["karthik", "KARTHIK", "karthik@example.com"]) {
       const r = await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login, password: "correct horse battery" } });
       expect(r.statusCode).toBe(200);
@@ -216,11 +236,10 @@ describe("broker connections (generic, Kite first)", () => {
     expect(list[0]).toMatchObject({ id: "kite", name: "Zerodha Kite", authType: "oauth-redirect" });
     expect(list[0].fields.find((f: { key: string }) => f.key === "apiSecret").secret).toBe(true);
   });
-  it("needs a verified email to save broker credentials", async () => {
-    const s = await signUp("karthik");
-    const r = await ctx.app.inject({ method: "PUT", url: "/api/me/brokers/kite", headers: auth(s.token), payload: { apiKey: "k", apiSecret: "s" } });
-    expect(r.statusCode).toBe(403);
-    expect(json(r).error).toBe("verify_email");
+  it("needs a signed-in (so verified) user to save broker credentials", async () => {
+    await signUp("karthik");
+    const r = await ctx.app.inject({ method: "PUT", url: "/api/me/brokers/kite", payload: { apiKey: "k", apiSecret: "s" } });
+    expect(r.statusCode).toBe(401);
   });
   it("encrypts the secret, never returns it in lists, and gives it only to the owner's app", async () => {
     const t = await verifiedUser("karthik");
@@ -279,5 +298,29 @@ describe("database URL", () => {
     const u = cleanDatabaseUrl("postgresql://u:p@ep-x.aws.neon.tech/neondb?sslmode=require&channel_binding=require");
     expect(cleanDatabaseUrl('"postgresql://u:p@h/db?channel_binding=require"')).toBe("postgresql://u:p@h/db");
     expect(u).toBe("postgresql://u:p@ep-x.aws.neon.tech/neondb?sslmode=require");
+  });
+});
+
+describe("email via Brevo", () => {
+  it("posts to Brevo's API with the verified sender, and logs (doesn't throw) on failure", async () => {
+    const { createMailer, parseSender, verifyEmail } = await import("../apps/accounts/src/mailer.js");
+    expect(parseSender("Buddy <me@gmail.com>")).toEqual({ name: "Buddy", email: "me@gmail.com" });
+    expect(parseSender("me@gmail.com")).toEqual({ name: "Buddy", email: "me@gmail.com" });
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const logs: string[] = [];
+    let status = 201;
+    const fake = (async (url: string, init: RequestInit) => { calls.push({ url, init }); return new Response("{}", { status }); }) as unknown as typeof fetch;
+    const cfg = { BREVO_API_KEY: "xkeysib-test", EMAIL_FROM: "Buddy <me@gmail.com>" } as Parameters<typeof createMailer>[0];
+    const m = createMailer(cfg, (s) => logs.push(s), fake);
+    expect(m.mode).toBe("brevo");
+    await m.send(verifyEmail("u@example.com", "https://x/verify"));
+    expect(calls[0]!.url).toBe("https://api.brevo.com/v3/smtp/email");
+    expect((calls[0]!.init.headers as Record<string, string>)["api-key"]).toBe("xkeysib-test");
+    const body = JSON.parse(String(calls[0]!.init.body));
+    expect(body).toMatchObject({ sender: { name: "Buddy", email: "me@gmail.com" }, to: [{ email: "u@example.com" }], subject: "Verify your email for Buddy" });
+    status = 400;
+    await m.send(verifyEmail("u@example.com", "https://x/verify"));
+    expect(logs.at(-1)).toContain("Brevo answered 400");
+    expect(createMailer({} as Parameters<typeof createMailer>[0], () => {}).mode).toBe("log");
   });
 });

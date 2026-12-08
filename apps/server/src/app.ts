@@ -162,7 +162,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   let paperTimer: ReturnType<typeof setTimeout> | undefined;
   paper.onChange(() => {
     gen++; void refresh().catch(() => undefined);
-    if (importingPaper || !account.current?.emailVerified) return;
+    if (importingPaper || !account.signedIn) return;
     clearTimeout(paperTimer);
     paperTimer = setTimeout(() => { void account.putPaper(paper.exportBook()).catch((e) => app.log.warn({ err: (e as Error).message }, "Couldn't save paper trades")); }, 800);
   });
@@ -177,11 +177,11 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     setRisk: async (r) => { settings.risk = r; saveSettings(); await refresh(); },
     liveGate: async () => {
       if (mode !== "LIVE") return null;
-      if (!cfg.ALLOW_LIVE) return "ALLOW_LIVE is not enabled.";
-      if (account.enabled && !account.current?.emailVerified) return "Verify your email before trading live.";
+      if (!cfg.ALLOW_LIVE) return "Live trading isn't available in this version of Buddy.";
       if (kiteState !== "connected" || !kiteBroker) return "Kite is not connected. Please log in to Zerodha.";
+      // Static IP is optional: checked only when you've added one (Zerodha itself rejects orders from other IPs).
       const ip = await ipGuard.check(); // cached for a minute and refreshed in the background, so it adds no latency
-      if (ip.status !== "match") return ip.status === "not configured" ? "No static IP is registered in settings." : `Your public IP${ip.ip ? ` ${ip.ip}` : ""} doesn't match your registered static IP.`;
+      if (ip.status === "mismatch" || ip.status === "unknown") return ip.status === "unknown" ? "Couldn't check your public IP against your static IP. Check your internet connection." : `Your public IP${ip.ip ? ` ${ip.ip}` : ""} doesn't match your static IP.`;
       return null;
     },
   });
@@ -191,7 +191,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   // ---- account: load and clear the signed-in user's data ----
   async function loadBrokerCreds() {
     brokerCreds = null;
-    if (!account.current?.emailVerified) return;
+    if (!account.signedIn) return;
     const conns = await account.brokers().catch(() => []);
     const kite = conns.find((c) => c.broker === "kite");
     if (!kite) return;
@@ -229,7 +229,23 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     send({ type: "health", health: await health() });
     await refresh().catch(() => undefined);
   }
-  if (account.enabled) { await account.resume(); if (account.signedIn) await accountChanged(); }
+  // Restore the saved login. The hosted account service may be asleep (about a minute to wake), so the window isn't
+  // held up: after 4 s Buddy starts on the login screen marked "reconnecting" and keeps retrying in the background.
+  let resumeTimer: NodeJS.Timeout | undefined;
+  let closed = false;
+  const resumeLoop = async (attempt = 0): Promise<void> => {
+    if (closed || account.signedIn) return; // closed, or the user already logged in by hand
+    await account.resume();
+    if (closed) return;
+    if (account.signedIn) { await accountChanged(); return; }
+    if (account.reconnecting && attempt < 36) { resumeTimer = setTimeout(() => void resumeLoop(attempt + 1), 5000); return; } // ~3 min
+    if (account.reconnecting) { account.reconnecting = false; } // give up: the user can log in by hand
+    send({ type: "account", account: account.state() });
+  };
+  if (account.enabled) {
+    const first = resumeLoop();
+    await Promise.race([first, new Promise((r) => setTimeout(r, 4000).unref())]);
+  }
   const auditTimer = setInterval(() => { void account.flushAudit(); }, 3000);
   /** Trading needs a signed-in user when accounts are on. */
   const needsLogin = () => account.enabled && !account.signedIn;
@@ -250,7 +266,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   const ipTimer = setInterval(() => { if (mode === "LIVE") void ipGuard.check(true); }, 30_000);
   const healthTimer = setInterval(async () => { whisperOk = await whisper.healthy(); send({ type: "health", health: await health() }); }, 10000);
   if (opts.whisperHealth === undefined) void whisper.healthy().then((ok) => { whisperOk = ok; });
-  app.addHook("onClose", async () => { clearInterval(tickTimer); clearInterval(healthTimer); clearInterval(ipTimer); clearInterval(auditTimer); clearTimeout(paperTimer); await account.flushAudit(); market.stop(); demo.stop(); });
+  app.addHook("onClose", async () => { clearInterval(tickTimer); clearInterval(healthTimer); clearInterval(ipTimer); clearInterval(auditTimer); clearTimeout(paperTimer); clearTimeout(resumeTimer); closed = true; await account.flushAudit(); market.stop(); demo.stop(); });
 
   // ---- routes ----
   // Only Buddy's own window may drive it: browsers let any website call localhost and open websockets to it,
@@ -264,6 +280,15 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     const changes = req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS";
     const upgrade = (req.headers.upgrade ?? "").toLowerCase() === "websocket";
     if ((changes || upgrade) && origin && !allowedOrigins.has(origin)) return reply.code(403).send({ error: "This request didn't come from Buddy." });
+  });
+  // Signed out (accounts on): only the login screen's calls work. Nothing else (risk, mode, kill switch, keys,
+  // Kite login) can be changed or started until someone is logged in with a verified email.
+  const OPEN_WHEN_SIGNED_OUT = new Set(["/api/health", "/api/state", "/ws"]);
+  app.addHook("onRequest", async (req, reply) => {
+    if (!needsLogin()) return;
+    const path = req.url.split("?")[0] ?? "";
+    if (!path.startsWith("/api/") || path.startsWith("/api/account") || OPEN_WHEN_SIGNED_OUT.has(path)) return;
+    return reply.code(401).send({ error: "Please log in to Buddy first." });
   });
   await app.register(websocket);
 
@@ -283,15 +308,16 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
       return out ?? account.state();
     } catch (e) {
       const err = e as AccountError;
-      return reply.code(err.status && err.status < 600 ? err.status : 500).send({ error: err.message, code: err.code });
+      return reply.code(err.status && err.status < 600 ? err.status : 500).send({ error: err.message, code: err.code, ...(err.email ? { email: err.email } : {}) });
     }
   };
   app.get("/api/account", async () => ({ ...account.state(), google: await account.googleAvailable() }));
-  app.post("/api/account/signup", accountRoute((b) => account.signUp(b.username ?? "", b.email ?? "", b.password ?? "")));
+  // Sign-up only creates the account and sends the email: the user stays on the login screen until verified.
+  app.post("/api/account/signup", accountRoute((b) => account.signUp(b.username ?? "", b.email ?? "", b.password ?? ""), false));
   app.post("/api/account/login", accountRoute((b) => account.logIn(b.login ?? "", b.password ?? "")));
   app.post("/api/account/logout", accountRoute(() => account.logOut()));
   app.post("/api/account/refresh", accountRoute(async () => { await account.refreshUser(); }));
-  app.post("/api/account/resend", accountRoute(async () => { await account.resendVerification(); return { ok: true }; }, false));
+  app.post("/api/account/resend", accountRoute(async (b) => { await account.resendVerification(b.email ?? ""); return { ok: true }; }, false));
   app.post("/api/account/forgot", accountRoute(async (b) => { await account.forgotPassword(b.email ?? ""); return { ok: true }; }, false));
   app.post("/api/account/username", accountRoute((b) => account.setUsername(b.username ?? "")));
   app.post("/api/account/google", async () => {
@@ -362,12 +388,12 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     if (req.body?.mode === "PAPER") { mode = "PAPER"; gen++; await refresh(); send({ type: "health", health: await health() }); return { mode }; }
     if (req.body?.mode !== "LIVE") return reply.code(400).send({ error: "mode must be PAPER or LIVE" });
     if (req.body.confirm !== "GO LIVE") return reply.code(400).send({ error: "Type GO LIVE to confirm." });
-    if (!cfg.ALLOW_LIVE) return reply.code(403).send({ error: "Live trading is disabled. Set ALLOW_LIVE=true in .env to allow it." });
-    if (kiteState !== "connected") return reply.code(403).send({ error: "Log in to Zerodha first." });
-    if (!settings.risk) return reply.code(403).send({ error: "Set your risk limits first." });
-    if (account.enabled && !account.current?.emailVerified) return reply.code(403).send({ error: "Verify your email before trading live." });
+    if (!cfg.ALLOW_LIVE) return reply.code(403).send({ error: "Live trading isn't available in this version of Buddy. Use the Buddy desktop app to trade live." });
+    if (kiteState !== "connected") return reply.code(403).send({ error: "Connect Zerodha first (Settings → Connections)." });
+    if (!settings.risk) return reply.code(403).send({ error: "Set your risk limits first (Settings → Risk limits)." });
     const ip = await ipGuard.check(true);
-    if (ip.status !== "match") return reply.code(403).send({ error: `Static IP check failed (${ip.status}).` });
+    if (ip.status === "mismatch") return reply.code(403).send({ error: `Your public IP${ip.ip ? ` ${ip.ip}` : ""} doesn't match your static IP. Fix it in Settings → Connections, or remove it.` });
+    if (ip.status === "unknown") return reply.code(403).send({ error: "Couldn't check your public IP against your static IP. Check your internet connection and try again." });
     mode = "LIVE";
     audit("mode", { mode });
     gen++;
@@ -376,9 +402,10 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     return { mode };
   });
 
-  app.post<{ Body: { kiteApiKey?: string; kiteApiSecret?: string; anthropicApiKey?: string; openaiApiKey?: string } }>("/api/keys", async (req) => {
+  // Broker keys only. Buddy's own AI service keys (ANTHROPIC_API_KEY, OPENAI_API_KEY) come from the server's
+  // environment / .env and can't be set or changed from the UI.
+  app.post<{ Body: { kiteApiKey?: string; kiteApiSecret?: string } }>("/api/keys", async (req) => {
     const b = req.body ?? {};
-    if (b.openaiApiKey !== undefined) secrets.set("OPENAI_API_KEY", b.openaiApiKey.trim());
     if (account.enabled && (b.kiteApiKey || b.kiteApiSecret)) {
       // Signed in: broker logins belong to the account (encrypted there), not to this device.
       if (!account.signedIn) return { error: "Please log in first." };
@@ -388,7 +415,6 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
       if (b.kiteApiKey !== undefined) secrets.set("KITE_API_KEY", b.kiteApiKey.trim());
       if (b.kiteApiSecret !== undefined) secrets.set("KITE_API_SECRET", b.kiteApiSecret.trim());
     }
-    if (b.anthropicApiKey !== undefined) { secrets.set("ANTHROPIC_API_KEY", b.anthropicApiKey.trim()); claude = new ClaudeFallback(anthropicKey(), cfg.CLAUDE_MODEL); }
     if (kiteKey() && kiteState === "not configured") kiteState = "login required";
     const h = await health();
     send({ type: "health", health: h });
@@ -401,9 +427,20 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     return reply.redirect(`https://kite.zerodha.com/connect/login?v=3&api_key=${encodeURIComponent(key)}`);
   });
 
+  /**
+   * The Zerodha login runs in its own small window (a popup in the browser, a child window in the desktop app).
+   * The callback answers with a page that closes that window by itself; opened in the main window instead,
+   * it goes back to Buddy. The main window learns the result over the websocket (health update).
+   */
+  const kiteDone = (ok: boolean, text: string) =>
+    `<!doctype html><meta charset="utf-8"><title>Zerodha</title><body style="font-family:system-ui,sans-serif;background:#0b0b0b;color:#eee;display:grid;place-items:center;height:100vh;margin:0">` +
+    `<div style="text-align:center;max-width:22rem"><h2 style="color:${ok ? "#7ee2a8" : "#ff8a80"}">${ok ? "Zerodha connected" : "Zerodha login failed"}</h2><p>${text}</p>` +
+    `<button onclick="window.opener ? window.close() : location.replace('/')" style="padding:10px 18px;border-radius:999px;border:0;background:#ffb000;font-weight:600;cursor:pointer">${ok ? "Close" : "Back to Buddy"}</button></div>` +
+    `<script>${ok ? "setTimeout(function(){ if (window.opener) window.close(); else location.replace('/?kite=connected'); }, 1200);" : ""}</script></body>`;
   app.get<{ Querystring: { request_token?: string; status?: string } }>("/api/kite/callback", async (req, reply) => {
     const key = kiteKey(); const secret = kiteSecret(); const token = req.query.request_token;
-    if (!key || !secret || !token) return reply.code(400).type("text/html").send("<p>Missing Kite key, secret or request token.</p><a href='/'>Back to Buddy</a>");
+    if (req.query.status && req.query.status !== "success") return reply.code(400).type("text/html").send(kiteDone(false, "The Zerodha login was cancelled or didn't finish. Try again from Buddy."));
+    if (!key || !secret || !token) return reply.code(400).type("text/html").send(kiteDone(false, "Buddy is missing your Kite API key or secret, or Zerodha didn't send a login token. Check Settings → Connections."));
     try {
       const session = await createKite(key).generateSession(token, secret);
       const expires = nextKiteExpiry();
@@ -412,10 +449,10 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
       await connectKite(session.access_token);
       if (brokerCreds) void account.brokerStatus(brokerCreds.id, "connected", expires).catch(() => undefined);
       send({ type: "health", health: await health() });
-      return reply.redirect("/?kite=connected");
+      return reply.type("text/html").send(kiteDone(true, "You're logged in to Zerodha for today. This window closes by itself."));
     } catch (e) {
       app.log.warn({ err: (e as Error).message }, "Kite login failed");
-      return reply.code(400).type("text/html").send("<p>Kite login failed. Check your API secret and try again.</p><a href='/'>Back to Buddy</a>");
+      return reply.code(400).type("text/html").send(kiteDone(false, "Zerodha didn't accept the login. Check your Kite API secret in Settings → Connections and try again."));
     }
   });
 

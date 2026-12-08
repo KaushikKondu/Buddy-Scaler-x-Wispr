@@ -34,15 +34,16 @@ export const DEFAULT_ACCOUNTS_URL = "https://buddy-accounts.onrender.com";
  * "off" (in either place) runs Buddy as one local user with no login, as before accounts existed.
  * Must be https (http only for localhost, for development).
  */
-export function accountsUrl(env: NodeJS.ProcessEnv, fileConfig: { accountsUrl?: unknown } | null, builtIn?: string): string | undefined {
-  const pick = [env.BUDDY_ACCOUNTS_URL, fileConfig?.accountsUrl, builtIn, DEFAULT_ACCOUNTS_URL]
-    .find((v): v is string => typeof v === "string" && v.trim() !== "");
-  if (!pick || pick.trim().toLowerCase() === "off") return undefined;
-  let u: URL;
-  try { u = new URL(pick.trim()); } catch { return undefined; }
-  const local = u.hostname === "localhost" || u.hostname === "127.0.0.1";
-  if (u.protocol !== "https:" && !(u.protocol === "http:" && local)) return undefined;
-  return u.origin;
+export function accountsUrl(env: NodeJS.ProcessEnv, fileConfig: { accountsUrl?: unknown } | null, builtIn?: string): string {
+  for (const v of [env.BUDDY_ACCOUNTS_URL, fileConfig?.accountsUrl, builtIn]) {
+    if (typeof v !== "string" || v.trim() === "") continue;
+    try {
+      const u = new URL(v.trim());
+      const local = u.hostname === "localhost" || u.hostname === "127.0.0.1";
+      if (u.protocol === "https:" || (u.protocol === "http:" && local)) return u.origin;
+    } catch { /* not a URL: ignore */ }
+  }
+  return DEFAULT_ACCOUNTS_URL;
 }
 
 /** The Google sign-in hand-back: buddy://auth?ott=<one-time token>. Anything else is ignored. */
@@ -66,6 +67,23 @@ export function engineEnv(base: NodeJS.ProcessEnv, paths: { dataDir: string; web
     BUDDY_DATA_DIR: paths.dataDir,
     WEB_DIST: paths.webDist,
     WHISPER_URL: whisperUrl(),
+    // The desktop app is where live trading happens, so it's available by default (still behind the Zerodha
+    // login, risk limits, the static IP check if you add one, and a typed GO LIVE). ALLOW_LIVE=false turns it off.
+    ALLOW_LIVE: rest.ALLOW_LIVE === "false" ? "false" : "true",
     ...(paths.accountsUrl ? { ACCOUNTS_URL: paths.accountsUrl } : {}),
   };
+}
+
+/**
+ * Zerodha's login hands back ?request_token=…&status=… on whatever Redirect URL the Kite app has. Returns Buddy's
+ * own callback for that token (so the login finishes no matter what the Redirect URL is), or null if `url` isn't a
+ * hand-back. Buddy's own callback is left alone.
+ */
+export function kiteHandBack(url: string, origin: string): string | null {
+  let to: URL;
+  try { to = new URL(url); } catch { return null; }
+  const token = to.searchParams.get("request_token");
+  if (!token || to.origin === origin || !/^[A-Za-z0-9]{8,128}$/.test(token)) return null;
+  const q = new URLSearchParams({ request_token: token, status: to.searchParams.get("status") ?? "success" });
+  return `${origin}/api/kite/callback?${q.toString()}`;
 }

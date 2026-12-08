@@ -189,7 +189,8 @@ export interface OrderCard {
 
 /** The signed-in Buddy account (desktop app). "disabled" = no accounts service configured: single local user. */
 export interface AccountUser { id: string; email: string; emailVerified: boolean; username: string | null; name: string }
-export type AccountState = { status: "disabled" } | { status: "signed_out" } | { status: "signed_in"; user: AccountUser };
+/** `reconnecting`: a saved login exists but the account service didn't answer yet (e.g. waking up); Buddy keeps retrying. */
+export type AccountState = { status: "disabled" } | { status: "signed_out"; reconnecting?: boolean } | { status: "signed_in"; user: AccountUser };
 
 /** How long a command took: speech-to-text, and from hearing it to Buddy's answer (order placed, if any). */
 export interface Timing { sttMs?: number; stt?: "cloud" | "local"; totalMs: number }
