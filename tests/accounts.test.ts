@@ -277,6 +277,7 @@ describe("database URL", () => {
   it("drops Neon's channel_binding option and keeps sslmode", async () => {
     const { cleanDatabaseUrl } = await import("../packages/db/src/index.js");
     const u = cleanDatabaseUrl("postgresql://u:p@ep-x.aws.neon.tech/neondb?sslmode=require&channel_binding=require");
+    expect(cleanDatabaseUrl('"postgresql://u:p@h/db?channel_binding=require"')).toBe("postgresql://u:p@h/db");
     expect(u).toBe("postgresql://u:p@ep-x.aws.neon.tech/neondb?sslmode=require");
   });
 });

@@ -27,7 +27,7 @@ pnpm desktop                           # run the app
 pnpm --filter @buddy/desktop dist      # Buddy.dmg into apps/desktop/release
 ```
 
-- **Accounts:** give the app the accounts backend's address once: at build time (`BUDDY_ACCOUNTS_URL=https://… pnpm --filter @buddy/desktop dist`), in `~/Library/Application Support/Buddy/config.json` as `{"accountsUrl": "https://…"}`, or with `BUDDY_ACCOUNTS_URL` when starting it. Buddy then opens on a log-in / sign-up screen, and each user's settings, paper trades and broker logins are kept in their account; the session token is kept in the macOS Keychain. Without an address, Buddy is a single local user and keeps everything on the Mac.
+- **Accounts:** the app signs in to Buddy's hosted accounts backend (https://buddy-accounts.onrender.com) out of the box, so it opens on a log-in / sign-up screen and each user's settings, paper trades and broker logins are kept in their account; the session token is kept in the macOS Keychain. To use another backend set `BUDDY_ACCOUNTS_URL=https://…` (or `{"accountsUrl": "https://…"}` in `~/Library/Application Support/Buddy/config.json`); set it to `off` to run as a single local user with no login.
 - **Google sign-in** opens in your browser and comes back to the app through a `buddy://` link.
 - **Kite redirect URL** to register in the Kite developer console: `http://127.0.0.1:47321/api/kite/callback`.
 - Live orders go from your Mac, so they leave from your own registered static IP.

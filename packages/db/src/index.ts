@@ -32,6 +32,8 @@ function migrationsFolder(): string {
  * postgres-js already uses SCRAM authentication and TLS (sslmode stays), so the option is dropped.
  */
 export function cleanDatabaseUrl(url: string): string {
+  // Copied from a .env file it may still carry quotes: DATABASE_URL="postgresql://…"
+  url = url.trim().replace(/^(['"])(.*)\1$/, "$2");
   try {
     const u = new URL(url);
     u.searchParams.delete("channel_binding");
