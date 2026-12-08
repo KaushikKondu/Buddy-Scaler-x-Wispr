@@ -84,6 +84,10 @@ export function kiteHandBack(url: string, origin: string): string | null {
   try { to = new URL(url); } catch { return null; }
   const token = to.searchParams.get("request_token");
   if (!token || to.origin === origin || !/^[A-Za-z0-9]{8,128}$/.test(token)) return null;
-  const q = new URLSearchParams({ request_token: token, status: to.searchParams.get("status") ?? "success" });
+  // Pass on Zerodha's own status (never assume success) and the one-time state Buddy sent with the login
+  // (redirect_params); the engine refuses the callback without both.
+  const q = new URLSearchParams({ request_token: token, status: to.searchParams.get("status") ?? "" });
+  const state = to.searchParams.get("state");
+  if (state && /^[0-9a-f]{32}$/.test(state)) q.set("state", state);
   return `${origin}/api/kite/callback?${q.toString()}`;
 }

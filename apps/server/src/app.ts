@@ -13,6 +13,7 @@ import { SecretStore } from "./secrets.js";
 import { DemoMarket } from "./market/demo.js";
 import type { MarketData } from "./market/types.js";
 import { createKite, IpGuard, KiteBroker, KiteMarket, nextKiteExpiry } from "@buddy/brokers";
+import { KiteLoginGuard, kiteCallbackProblem, kiteLoginUrl } from "./kite-login.js";
 import { WhisperClient } from "./speech/whisper.js";
 import { CloudWhisper } from "./speech/cloud.js";
 import { ClaudeFallback } from "./nlu/claude.js";
@@ -31,6 +32,8 @@ export interface AppOptions {
   tokenStore?: TokenStore;
   /** Called with a URL to open in the system browser (Google sign-in). The desktop app passes shell.openExternal. */
   openExternal?: (url: string) => void;
+  /** Kite client factory; tests pass a fake so no request reaches Zerodha. */
+  createKite?: typeof createKite;
 }
 
 export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyInstance; conversation: Conversation; market: () => MarketData; broker: () => Broker; account: AccountLink; completeGoogle: (ott: string) => Promise<void> }> {
@@ -39,7 +42,14 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   const secrets = new SecretStore(cfg.BUDDY_DATA_DIR);
   const settingsFile = join(cfg.BUDDY_DATA_DIR, "settings.json");
   const auditFile = join(cfg.BUDDY_DATA_DIR, "audit.log");
-  const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? "info", redact: ["req.headers.authorization", "req.headers.cookie", "*.apiKey", "*.api_secret", "*.access_token"] } });
+  const app = Fastify({ logger: {
+    level: process.env.LOG_LEVEL ?? "info",
+    redact: ["req.headers.authorization", "req.headers.cookie", "*.apiKey", "*.api_secret", "*.access_token"],
+    // Log paths only, never query strings: the Kite callback carries request_token and state in the URL.
+    serializers: { req: (req) => ({ method: req.method, url: req.url.split("?")[0], host: req.headers.host, remoteAddress: req.ip }) },
+  } });
+  const kiteFor = opts.createKite ?? createKite;
+  const kiteLogin = new KiteLoginGuard();
   // First thing, before any route: in the desktop app nothing answers without the window's secret.
   if (opts.localAuth) registerLocalAuth(app, opts.localAuth);
 
@@ -81,7 +91,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   async function connectKite(accessToken: string) {
     const key = kiteKey();
     if (!key) return;
-    const kc = createKite(key, accessToken);
+    const kc = kiteFor(key, accessToken);
     const km = new KiteMarket(kc, key, accessToken);
     await km.load();
     market.stop?.();
@@ -424,7 +434,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   app.get("/api/kite/login", async (_req, reply) => {
     const key = kiteKey();
     if (!key) return reply.code(400).send({ error: "Kite API key not set." });
-    return reply.redirect(`https://kite.zerodha.com/connect/login?v=3&api_key=${encodeURIComponent(key)}`);
+    return reply.redirect(kiteLoginUrl(key, kiteLogin.start()));
   });
 
   /**
@@ -437,12 +447,17 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     `<div style="text-align:center;max-width:22rem"><h2 style="color:${ok ? "#7ee2a8" : "#ff8a80"}">${ok ? "Zerodha connected" : "Zerodha login failed"}</h2><p>${text}</p>` +
     `<button onclick="window.opener ? window.close() : location.replace('/')" style="padding:10px 18px;border-radius:999px;border:0;background:#ffb000;font-weight:600;cursor:pointer">${ok ? "Close" : "Back to Buddy"}</button></div>` +
     `<script>${ok ? "setTimeout(function(){ if (window.opener) window.close(); else location.replace('/?kite=connected'); }, 1200);" : ""}</script></body>`;
-  app.get<{ Querystring: { request_token?: string; status?: string } }>("/api/kite/callback", async (req, reply) => {
+  app.get<{ Querystring: { request_token?: string; status?: string; state?: string } }>("/api/kite/callback", async (req, reply) => {
     const key = kiteKey(); const secret = kiteSecret(); const token = req.query.request_token;
-    if (req.query.status && req.query.status !== "success") return reply.code(400).type("text/html").send(kiteDone(false, "The Zerodha login was cancelled or didn't finish. Try again from Buddy."));
+    // Refuse before anything is sent to Kite: the login must be one this Buddy started (one-time state) and Zerodha
+    // must report success (a missing status is not success).
+    if (req.query.status !== "success") return reply.code(400).type("text/html").send(kiteDone(false, "The Zerodha login was cancelled or didn't finish. Try again from Buddy."));
     if (!key || !secret || !token) return reply.code(400).type("text/html").send(kiteDone(false, "Buddy is missing your Kite API key or secret, or Zerodha didn't send a login token. Check Settings → Connections."));
+    // Missing keys first (nothing is sent to Kite either way, and it's the more useful message), then the one-time state.
+    const problem = kiteCallbackProblem(req.query, kiteLogin.consume(req.query.state));
+    if (problem) { audit("kite_login_refused", { reason: problem }); return reply.code(400).type("text/html").send(kiteDone(false, problem)); }
     try {
-      const session = await createKite(key).generateSession(token, secret);
+      const session = await kiteFor(key).generateSession(token, secret);
       const expires = nextKiteExpiry();
       secrets.set(kiteTokenKey(), session.access_token);
       secrets.set(kiteExpiryKey(), String(expires));
