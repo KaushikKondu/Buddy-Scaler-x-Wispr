@@ -27,9 +27,9 @@ pnpm desktop                           # run the app
 pnpm --filter @buddy/desktop dist      # Buddy.dmg into apps/desktop/release
 ```
 
-- **Accounts:** the app signs in to Buddy's hosted accounts backend (https://buddy-accounts.onrender.com) out of the box, so it opens on a log-in / sign-up screen and each user's settings, paper trades and broker logins are kept in their account; the session token is kept in the macOS Keychain. To use another backend set `BUDDY_ACCOUNTS_URL=https://…` (or `{"accountsUrl": "https://…"}` in `~/Library/Application Support/Buddy/config.json`); set it to `off` to run as a single local user with no login.
+- **Accounts:** the app signs in to Buddy's hosted accounts backend (https://buddy-accounts.onrender.com) out of the box, so it opens on a log-in / sign-up screen and each user's settings, paper trades and broker logins are kept in their account; the session token is kept in the macOS Keychain. To use another backend set `BUDDY_ACCOUNTS_URL=https://…` (or `{"accountsUrl": "https://…"}` in `~/Library/Application Support/Buddy/config.json`). Login is always required in the desktop app. If the account service is asleep or offline at start-up, Buddy shows the login screen and keeps reconnecting to restore your saved login.
 - **Google sign-in** opens in your browser and comes back to the app through a `buddy://` link.
-- **Kite redirect URL** to register in the Kite developer console: `http://127.0.0.1:47321/api/kite/callback`.
+- **Kite redirect URL:** register `http://127.0.0.1:47321/api/kite/callback` in the Kite developer console. The desktop app also finishes the login if it's set to something else: it takes the token from Zerodha's hand-back in its login window, before the redirect leaves the Mac.
 - Live orders go from your Mac, so they leave from your own registered static IP.
 
 ## Host it free (Render)
@@ -47,7 +47,7 @@ The hosted copy is paper trading on demo prices: live orders can only come from 
 ### Accounts backend
 
 1. Create a free Postgres at [neon.tech](https://neon.tech) and copy its connection string.
-2. In the same Blueprint, fill in `DATABASE_URL`, `BUDDY_MASTER_KEY` (`openssl rand -base64 32`, keep a copy), and the Gmail settings (`SMTP_USER`, `SMTP_PASSWORD` = a Gmail app password, `EMAIL_FROM`). Google sign-in is optional (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`; redirect URI `https://<accounts address>/api/auth/callback/google`).
+2. In the same Blueprint, fill in `DATABASE_URL`, `BUDDY_MASTER_KEY` (`openssl rand -base64 32`, keep a copy), and email: `BREVO_API_KEY` (from [brevo.com](https://www.brevo.com), free for 300 emails a day) and `EMAIL_FROM` (a sender you verified in Brevo, e.g. `Buddy <you@gmail.com>`). Email uses Brevo's HTTPS API because Render's free plan blocks SMTP. Google sign-in is optional (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`; redirect URI `https://<accounts address>/api/auth/callback/google`).
 3. Use the service's `https://buddy-accounts-….onrender.com` address as the desktop app's accounts URL.
 
 ## What works without keys
@@ -60,9 +60,9 @@ The hosted copy is paper trading on demo prices: live orders can only come from 
 | Paper trading on simulated prices | ✅ | ✅ on real Kite prices |
 | Claude fallback for unusual phrasing | "key not set" | `ANTHROPIC_API_KEY` |
 | Real instruments, live prices | demo data | `KITE_API_KEY`, `KITE_API_SECRET` + Zerodha login |
-| Live orders | impossible | `ALLOW_LIVE=true`, Kite login, matching static IP, typed "GO LIVE" |
+| Live orders | impossible | Desktop app (or `ALLOW_LIVE=true`), Kite login, risk limits, typed "GO LIVE"; static IP optional (checked when added) |
 
-Copy `.env.example` to `.env` to add keys, or paste them in **Settings → Broker & keys**. Keys pasted in the UI are stored AES-256-GCM encrypted in the data volume and are never sent back to the browser.
+Copy `.env.example` to `.env` to add keys. `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` are Buddy's own service keys: they are set only on the server (`.env` or the environment), never in the UI, and users don't see them. Kite keys can also be pasted in **Settings → Broker & keys** (or, when signed in, are saved encrypted to the user's account); pasted keys are stored AES-256-GCM encrypted and never sent back to the browser.
 
 ## Try these
 
@@ -105,7 +105,7 @@ Safety rules built into the code:
 - **Quantities are explicit.** Lots convert using the instrument master's lot size. "900 quantity" means 900 shares. Buddy never multiplies silently.
 - **No duplicates.** Each order has a unique tag, there's an in-flight lock, and a timeout triggers an order-book check instead of a blind retry.
 - **Buddy never hears itself.** Voice detection pauses while it speaks.
-- **Paper can't leak into live.** Live needs `ALLOW_LIVE=true`, a Kite session, a matching static IP and a typed "GO LIVE". It can never be switched on by voice.
+- **Paper can't leak into live.** Live needs a Kite session, risk limits and a typed "GO LIVE", and is only available where `ALLOW_LIVE` is on (the desktop app by default, never the web demo). A static IP is optional; once added, every live order checks it. It can never be switched on by voice.
 
 ## Development
 
@@ -129,7 +129,7 @@ pnpm dev:accounts                # http://localhost:4000, no setup needed
 curl localhost:4000/api/health   # database, email and Google status
 ```
 
-With nothing configured it uses an embedded Postgres (PGlite) in `BUDDY_DATA_DIR/db`, prints emails to its log, hides Google sign-in, and generates `AUTH_SECRET` and `BUDDY_MASTER_KEY` into the data folder. For real hosting set `DATABASE_URL` (e.g. Neon), `AUTH_SECRET`, `BUDDY_MASTER_KEY`, `ACCOUNTS_PUBLIC_URL`, the `SMTP_*` settings (Gmail works with an app password) and, for Google, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. See `.env.example`.
+With nothing configured it uses an embedded Postgres (PGlite) in `BUDDY_DATA_DIR/db`, prints emails to its log, hides Google sign-in, and generates `AUTH_SECRET` and `BUDDY_MASTER_KEY` into the data folder. For real hosting set `DATABASE_URL` (e.g. Neon), `AUTH_SECRET`, `BUDDY_MASTER_KEY`, `ACCOUNTS_PUBLIC_URL`, `BREVO_API_KEY` and `EMAIL_FROM` (email via Brevo's HTTPS API) and, for Google, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. See `.env.example`.
 
 | Route | What it does |
 | --- | --- |
@@ -144,7 +144,7 @@ With nothing configured it uses an embedded Postgres (PGlite) in `BUDDY_DATA_DIR
 | `POST/GET /api/me/audit` | Order and settings history reported by the app |
 | `DELETE /api/me` | Deletes the account and everything in it |
 
-The desktop app authenticates with `Authorization: Bearer <token>`. Trading-related routes need a verified email.
+The desktop app authenticates with `Authorization: Bearer <token>`. There is no session until the email is verified: sign-up only sends the link, and a login before verifying answers `verify_email` (with the address) so the app can show "Check your inbox" and resend it (`POST /api/resend-verification`).
 
 ## Compliance
 

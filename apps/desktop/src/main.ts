@@ -20,7 +20,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DESKTOP_COOKIE } from "../../server/src/local-auth.js";
-import { accountsUrl, desktopOrigin, desktopToken, engineEnv, oneTimeTokenFrom, whisperArgs, whisperUrl } from "./engine-env.js";
+import { accountsUrl, desktopOrigin, desktopToken, engineEnv, kiteHandBack, oneTimeTokenFrom, whisperArgs, whisperUrl } from "./engine-env.js";
 
 declare const __BUDDY_ACCOUNTS_URL__: string | undefined; // set by scripts/build.mjs from BUDDY_ACCOUNTS_URL at build time
 
@@ -153,7 +153,43 @@ async function createWindow(origin: string) {
   });
   win.once("ready-to-show", () => win?.show());
   // Links that open new windows go to the system browser; only https.
-  win.webContents.setWindowOpenHandler(({ url }) => { if (url.startsWith("https://")) void shell.openExternal(url); return { action: "deny" }; });
+  // The Zerodha login opens in its own child window (normal title bar, closable, the trading screen stays put).
+  // Anything else that tries to open a window goes to the system browser (https only).
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    let u: URL | null = null;
+    try { u = new URL(url); } catch { /* ignore */ }
+    if (u && u.origin === origin && u.pathname === "/api/kite/login") {
+      return { action: "allow", overrideBrowserWindowOptions: {
+        parent: win ?? undefined, width: 520, height: 760, minWidth: 420, minHeight: 600, title: "Log in to Zerodha",
+        backgroundColor: "#0b0b0b", autoHideMenuBar: true, fullscreenable: false,
+        webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true },
+      } };
+    }
+    if (url.startsWith("https://")) void shell.openExternal(url);
+    return { action: "deny" };
+  });
+  win.webContents.on("did-create-window", (child) => {
+    child.webContents.setWindowOpenHandler(({ url }) => { if (url.startsWith("https://")) void shell.openExternal(url); return { action: "deny" }; });
+    // Only Zerodha's pages and Buddy's own callback may load in the login window. When Zerodha hands the login
+    // back (?request_token=…&status=…), Buddy takes it from the address whatever Redirect URL the Kite app has
+    // (Zerodha's recommended approach for desktop apps), stops the redirect before it leaves the Mac, and finishes
+    // the login itself. So the Kite app's Redirect URL can be anything.
+    const guard = (e: { preventDefault: () => void }, url: string) => {
+      const handBack = kiteHandBack(url, origin);
+      if (handBack) { e.preventDefault(); void child.loadURL(handBack); return; }
+      let to: URL;
+      try { to = new URL(url); } catch { e.preventDefault(); return; }
+      if (to.origin === "https://kite.zerodha.com" || to.origin === origin) return;
+      e.preventDefault();
+    };
+    child.webContents.on("will-navigate", guard);
+    child.webContents.on("will-redirect", guard);
+    // Back on Buddy's own pages but not the callback (e.g. "Back to Buddy"): the job is done, close it.
+    child.webContents.on("did-navigate", (_e, url) => {
+      const to = new URL(url);
+      if (to.origin === origin && !to.pathname.startsWith("/api/kite/")) child.close();
+    });
+  });
   // The window may only show Buddy itself and the Zerodha login page (the Kite login redirects back to Buddy).
   win.webContents.on("will-navigate", (e, url) => {
     const u = new URL(url);

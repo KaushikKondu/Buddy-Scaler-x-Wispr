@@ -29,7 +29,7 @@ export function createAuth(db: Db, cfg: AccountsConfig, mailer: Mailer, opts: { 
       enabled: true,
       minPasswordLength: 10,
       maxPasswordLength: 128,
-      requireEmailVerification: false, // users can sign in; trading and broker logins need a verified email
+      requireEmailVerification: true, // no session until the email is verified: the app stays on the login screen
       resetPasswordTokenExpiresIn: 3600,
       revokeSessionsOnPasswordReset: true,
       password: {

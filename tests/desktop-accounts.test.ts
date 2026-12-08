@@ -49,8 +49,8 @@ const settle = (ms = 1200) => new Promise((r) => setTimeout(r, ms));
 async function signedUpVerified(s: Awaited<ReturnType<typeof buildApp>>, username = "karthik") {
   expect((await post(s, "/api/account/signup", { username, email: `${username}@example.com`, password: "correct horse battery" })).status).toBe(200);
   await verifyLatestEmail();
-  const r = await post(s, "/api/account/refresh");
-  expect(r.body.user.emailVerified).toBe(true);
+  const r = await post(s, "/api/account/login", { login: username, password: "correct horse battery" });
+  expect(r.body).toMatchObject({ status: "signed_in", user: { emailVerified: true } });
 }
 
 describe("desktop app with accounts", () => {
@@ -63,9 +63,16 @@ describe("desktop app with accounts", () => {
   it("signs up through the app, verifies, and keeps risk limits and paper trades in the account", async () => {
     const s = await device();
     const r = await post(s, "/api/account/signup", { username: "karthik", email: "karthik@example.com", password: "correct horse battery" });
-    expect(r.body).toMatchObject({ status: "signed_in", user: { username: "karthik", emailVerified: false } });
+    // Sign-up doesn't let anyone in: still on the login screen until the email is verified.
+    expect(r.body).toEqual({ verify: "karthik@example.com" });
+    expect((await get(s, "/api/account")).status).toBe("signed_out");
+    expect((await post(s, "/api/command", { text: "what is my pnl" })).status).toBe(401);
+    const early = await post(s, "/api/account/login", { login: "karthik", password: "correct horse battery" });
+    expect(early.status).toBe(403);
+    expect(early.body).toMatchObject({ code: "verify_email", email: "karthik@example.com" });
+    expect((await post(s, "/api/account/resend", { email: "karthik@example.com" })).status).toBe(200);
     await verifyLatestEmail();
-    await post(s, "/api/account/refresh");
+    expect((await post(s, "/api/account/login", { login: "karthik", password: "correct horse battery" })).body.status).toBe("signed_in");
     expect((await post(s, "/api/risk", DEMO_RISK)).status).toBe(200);
     expect(await say(s, "buy 2 lots nifty 24000 ce")).toMatchObject({ replies: [expect.stringMatching(/Bought 150 NIFTY 24000 CE/)] });
     await settle();
@@ -127,6 +134,7 @@ describe("desktop app with accounts", () => {
   it("finishes a Google sign-in handed back to the app", async () => {
     const s = await device();
     await post(s, "/api/account/signup", { username: "karthik", email: "karthik@example.com", password: "correct horse battery" });
+    await verifyLatestEmail();
     const token = (await backend.app.inject({ method: "POST", url: "/api/login", payload: { login: "karthik", password: "correct horse battery" } })).json().token;
     const done = await backend.app.inject({ url: "/desktop/google/done", headers: { authorization: `Bearer ${token}` } });
     const ott = decodeURIComponent(done.body.match(/buddy:\/\/auth\?ott=([^&"]+)/)![1]!);
@@ -144,12 +152,20 @@ describe("desktop app with accounts", () => {
     expect((await post(s, "/api/risk", DEMO_RISK, { origin: "http://127.0.0.1:3000" })).status).toBe(200);
   });
 
-  it("live trading needs a verified email", async () => {
+  it("an unverified account can't get in at all, so there's nothing to trade with", async () => {
     const s = await device();
     await post(s, "/api/account/signup", { username: "karthik", email: "karthik@example.com", password: "correct horse battery" });
-    await post(s, "/api/risk", DEMO_RISK);
-    const r = await post(s, "/api/mode", { mode: "LIVE", confirm: "GO LIVE" });
-    expect(r.status).toBe(403);
+    expect((await post(s, "/api/risk", DEMO_RISK)).status).toBe(401);
+    expect((await post(s, "/api/mode", { mode: "LIVE", confirm: "GO LIVE" })).status).toBe(401);
+  });
+
+  it("users can't set Buddy's own AI keys (Anthropic, OpenAI): those only come from the server's environment", async () => {
+    const s = await device();
+    await signedUpVerified(s);
+    await post(s, "/api/keys", { anthropicApiKey: "sk-ant-user-supplied", openaiApiKey: "sk-user-supplied" });
+    const h = await get(s, "/api/health");
+    expect(h.claude).toBe("key not set");
+    expect(h.openai).not.toBe("ready");
   });
 
   it("sends orders to the account's audit log", async () => {
@@ -161,5 +177,28 @@ describe("desktop app with accounts", () => {
     const token = (await backend.app.inject({ method: "POST", url: "/api/login", payload: { login: "karthik", password: "correct horse battery" } })).json().token;
     const log = (await backend.app.inject({ url: "/api/me/audit", headers: { authorization: `Bearer ${token}` } })).json() as Array<{ event: string }>;
     expect(log.map((e) => e.event)).toContain("order");
+  });
+});
+
+describe("saved login when the account service is asleep", () => {
+  it("keeps the token and reconnects instead of logging out; a 401 ends it", async () => {
+    const { AccountLink } = await import("../apps/server/src/account.js");
+    let token: string | undefined = "saved";
+    const store = { get: () => token, set: (t: string | undefined) => { token = t; } };
+    let mode: "down" | "up" | "expired" = "down";
+    const fake = (async () => {
+      if (mode === "down") throw new Error("ECONNREFUSED");
+      if (mode === "expired") return new Response(JSON.stringify({ message: "Unauthorized" }), { status: 401 });
+      return new Response(JSON.stringify({ id: "u1", email: "a@b.c", emailVerified: true, username: "abc", name: "abc" }), { status: 200 });
+    }) as typeof fetch;
+    const link = new AccountLink("https://acc.example", store, fake);
+    expect(await link.resume()).toEqual({ status: "signed_out", reconnecting: true });
+    expect(token).toBe("saved");
+    mode = "up";
+    expect((await link.resume()).status).toBe("signed_in");
+    mode = "expired";
+    const fresh = new AccountLink("https://acc.example", store, fake);
+    expect(await fresh.resume()).toEqual({ status: "signed_out" });
+    expect(token).toBeUndefined();
   });
 });

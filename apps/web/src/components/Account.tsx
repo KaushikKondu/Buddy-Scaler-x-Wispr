@@ -6,13 +6,19 @@ import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
 import Divider from "@mui/material/Divider";
 import Paper from "@mui/material/Paper";
-import Tab from "@mui/material/Tab";
-import Tabs from "@mui/material/Tabs";
+import IconButton from "@mui/material/IconButton";
+import InputAdornment from "@mui/material/InputAdornment";
+import Link from "@mui/material/Link";
+import CheckIcon from "@mui/icons-material/Check";
+import MailIcon from "@mui/icons-material/MarkEmailUnreadOutlined";
+import Visibility from "@mui/icons-material/VisibilityOutlined";
+import VisibilityOff from "@mui/icons-material/VisibilityOffOutlined";
 import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
 import type { AccountState } from "@buddy/shared";
 import { useBuddy } from "../store";
-import { api } from "../format";
+import { fonts } from "../theme/tokens";
+import { api, openKiteLogin } from "../format";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { EntityText } from "../ui/EntityText";
 import { Tag } from "../ui/Tag";
@@ -36,74 +42,202 @@ async function startGoogle(setMsg: (m: Msg) => void) {
   } catch (e) { setMsg({ ok: false, text: (e as Error).message }); }
 }
 
+/** api() that keeps the server's extra fields (code, email) on the thrown error. */
+async function call<T>(path: string, body: unknown): Promise<T> {
+  const res = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error((data as { error?: string }).error ?? `Request failed (${res.status})`), data as { code?: string; email?: string });
+  if (data && typeof data === "object" && "status" in data) useBuddy.getState().set({ account: data as AccountState });
+  return data as T;
+}
+
 function Field(props: React.ComponentProps<typeof TextField>) {
   return <TextField fullWidth size="medium" autoComplete="off" {...props} />;
 }
 
-/** Full-screen login / sign-up / forgot password, shown until the user is signed in. */
-export function AuthScreen() {
-  const [tab, setTab] = useState<"login" | "signup" | "forgot">("login");
+function PasswordField(props: React.ComponentProps<typeof TextField>) {
+  const [show, setShow] = useState(false);
+  return (
+    <Field {...props} type={show ? "text" : "password"}
+      slotProps={{ input: { endAdornment: (
+        <InputAdornment position="end">
+          <IconButton size="small" edge="end" aria-label={show ? "Hide password" : "Show password"} onClick={() => setShow(!show)}>
+            {show ? <VisibilityOff fontSize="small" /> : <Visibility fontSize="small" />}
+          </IconButton>
+        </InputAdornment>
+      ) } }} />
+  );
+}
+
+const SAMPLES = ["Nifty ka 24000 CE ke 2 lots le lo", "make that 1 lot instead", "aaj ka P&L kitna hua?"];
+const FACTS = ["Paper trading until you choose to go live", "Every order checked against your risk limits", "Live orders leave from your own static IP"];
+
+/** Left half of the login screen: what Buddy is. Hidden on narrow windows. */
+function BrandPanel() {
+  return (
+    <Box sx={{
+      display: { xs: "none", md: "flex" }, flexDirection: "column", justifyContent: "space-between", p: 6, gap: 4,
+      borderRight: 1, borderColor: "divider", position: "relative", overflow: "hidden",
+      backgroundColor: "background.default",
+      backgroundImage: "radial-gradient(circle, rgba(255,176,0,0.10) 1px, transparent 1.6px)", backgroundSize: "14px 14px",
+    }}>
+      <Box sx={{ display: "flex", alignItems: "center", gap: 1.25 }}>
+        <Box aria-hidden sx={{ width: "0.9rem", height: "0.9rem", borderRadius: "3px", bgcolor: "primary.main", boxShadow: "0 0 18px rgba(255,176,0,0.55)" }} />
+        <Typography variant="h5" component="span" sx={{ fontWeight: 700, letterSpacing: "0.02em" }}>Buddy</Typography>
+      </Box>
+      <Box sx={{ display: "flex", flexDirection: "column", gap: 3, maxWidth: "30rem" }}>
+        <Typography variant="eyebrow" color="primary.main">Voice-first trading terminal</Typography>
+        <Typography component="p" sx={{ fontWeight: 700, lineHeight: 1.05, fontSize: "clamp(2.2rem, 3.4vw, 3.4rem)", letterSpacing: "-0.01em" }}>
+          Talk to your<br /><Box component="span" sx={{ color: "primary.main" }}>trading terminal.</Box>
+        </Typography>
+        <Typography color="text.secondary">In English or Hinglish. Buddy finds the exact instrument, checks your risk limits and places the order with Zerodha Kite.</Typography>
+        <Box sx={{ display: "flex", flexDirection: "column", gap: 1 }}>
+          {SAMPLES.map((t) => (
+            <Box key={t} sx={{ alignSelf: "flex-start", px: 1.5, py: 0.75, borderRadius: 2, border: 1, borderColor: "divider", bgcolor: "rgba(255,255,255,0.03)", fontFamily: fonts.mono, fontSize: "0.85rem" }}>
+              <Box component="span" sx={{ color: "primary.main", mr: 1 }}>›</Box>{t}
+            </Box>
+          ))}
+        </Box>
+      </Box>
+      <Box component="ul" sx={{ m: 0, p: 0, listStyle: "none", display: "flex", flexDirection: "column", gap: 1 }}>
+        {FACTS.map((t) => (
+          <Box component="li" key={t} sx={{ display: "flex", gap: 1, alignItems: "center", color: "text.secondary", fontSize: "0.9rem" }}>
+            <CheckIcon fontSize="small" sx={{ color: "primary.main" }} />{t}
+          </Box>
+        ))}
+      </Box>
+    </Box>
+  );
+}
+
+type View = "login" | "signup" | "forgot" | "verify";
+
+/**
+ * The only screen until someone is signed in with a verified email: log in, sign up, forgot password, and
+ * "check your inbox" after sign-up (or a login whose email isn't verified yet). Nothing of the terminal shows before.
+ */
+export function AuthScreen({ reconnecting = false }: { reconnecting?: boolean }) {
+  const [view, setView] = useState<View>("login");
   const [f, setF] = useState({ login: "", username: "", email: "", password: "" });
+  const [pending, setPending] = useState<{ email: string; login: string; password: string } | null>(null); // awaiting verification
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<Msg>(null);
   const [google, setGoogle] = useState(false);
   useEffect(() => { api<{ google?: boolean }>("/api/account").then((r) => setGoogle(!!r.google)).catch(() => setGoogle(false)); }, []);
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement>) => setF({ ...f, [k]: e.target.value });
+  const go = (v: View) => { setView(v); setMsg(null); };
+
+  const logIn = async (login: string, password: string) => {
+    try { await call("/api/account/login", { login, password }); }
+    catch (err) {
+      const e = err as Error & { code?: string; email?: string };
+      if (e.code === "verify_email") { setPending({ email: e.email ?? (login.includes("@") ? login : ""), login, password }); go("verify"); return false; }
+      throw e;
+    }
+    return true;
+  };
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true); setMsg(null);
     try {
-      if (tab === "login") await accountCall("/api/account/login", { login: f.login.trim(), password: f.password });
-      else if (tab === "signup") {
+      if (view === "login") await logIn(f.login.trim(), f.password);
+      else if (view === "signup") {
         const username = f.username.trim().toLowerCase();
         if (!USERNAME.test(username)) throw new Error("Username: 3–30 letters, numbers or _.");
         if (f.password.length < 10) throw new Error("Password: at least 10 characters.");
-        await accountCall("/api/account/signup", { username, email: f.email.trim(), password: f.password });
-      } else {
+        const r = await call<{ verify: string }>("/api/account/signup", { username, email: f.email.trim(), password: f.password });
+        setPending({ email: r.verify, login: username, password: f.password });
+        go("verify");
+      } else if (view === "forgot") {
         await api("/api/account/forgot", { email: f.email.trim() });
-        setMsg({ ok: true, text: "If that email has an account, we've sent a link to reset the password. It works for 1 hour." });
+        setMsg({ ok: true, text: "If that email has an account, we've sent a link to set a new password. It works for 1 hour." });
       }
     } catch (err) { setMsg({ ok: false, text: (err as Error).message }); }
     finally { setBusy(false); }
   };
 
+  /** "I've verified": log in with what they just typed (kept in memory on this screen only). */
+  const continueAfterVerify = async () => {
+    if (!pending) { go("login"); return; }
+    setBusy(true); setMsg(null);
+    try {
+      if (!(await logIn(pending.login, pending.password))) setMsg({ ok: false, text: "Not verified yet. Open the link in the email first, then try again." });
+    } catch (err) { setMsg({ ok: false, text: (err as Error).message }); }
+    finally { setBusy(false); }
+  };
+  const resend = async () => {
+    if (!pending?.email) return;
+    setBusy(true);
+    try { await api("/api/account/resend", { email: pending.email }); setMsg({ ok: true, text: `Sent a new link to ${pending.email}.` }); }
+    catch (err) { setMsg({ ok: false, text: (err as Error).message }); }
+    finally { setBusy(false); }
+  };
+
+  const title = { login: "Welcome back", signup: "Create your account", forgot: "Reset your password", verify: "Check your inbox" }[view];
+  const subtitle = {
+    login: "Log in to your Buddy account.",
+    signup: "Your settings, paper trades and broker logins stay with your account.",
+    forgot: "Enter your email and we'll send you a link to set a new password.",
+    verify: pending?.email ? `We sent a verification link to ${pending.email}. Open it, then come back here.` : "Open the verification link we emailed you, then come back here.",
+  }[view];
+
   return (
-    <Box sx={{ minHeight: "100vh", display: "grid", placeItems: "center", p: 2, position: "relative", zIndex: 2 }}>
-      <Paper sx={{ width: "min(26rem, 100%)", p: 3, display: "flex", flexDirection: "column", gap: 2 }}>
-        <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
-          <Box aria-hidden sx={{ width: "14px", height: "14px", borderRadius: "3px", bgcolor: "primary.main" }} />
-          <Typography variant="h4" component="h1">Buddy</Typography>
+    <Box sx={{ minHeight: "100vh", display: "grid", gridTemplateColumns: { xs: "1fr", md: "1.1fr 1fr" }, position: "relative", zIndex: 2, bgcolor: "background.default" }}>
+      <BrandPanel />
+      <Box sx={{ display: "grid", placeItems: "center", p: { xs: 2, sm: 4 } }}>
+        <Box sx={{ width: "min(25rem, 100%)", display: "flex", flexDirection: "column", gap: 2.5 }}>
+          <Box sx={{ display: { xs: "flex", md: "none" }, alignItems: "center", gap: 1 }}>
+            <Box aria-hidden sx={{ width: "0.8rem", height: "0.8rem", borderRadius: "3px", bgcolor: "primary.main" }} />
+            <Typography variant="h6" component="span" sx={{ fontWeight: 700 }}>Buddy</Typography>
+          </Box>
+          {view === "verify" && <MailIcon sx={{ fontSize: "2.5rem", color: "primary.main" }} />}
+          <Box>
+            <Typography component="h1" sx={{ fontWeight: 700, fontSize: "1.9rem", lineHeight: 1.15 }}>{title}</Typography>
+            <Typography color="text.secondary" sx={{ mt: 0.75 }}>{subtitle}</Typography>
+          </Box>
+
+          {view === "verify" ? (
+            <Box sx={{ display: "flex", flexDirection: "column", gap: 1.5 }}>
+              <Button variant="contained" size="large" disabled={busy} onClick={() => void continueAfterVerify()}>I've verified, continue</Button>
+              <Button variant="outlined" size="large" disabled={busy || !pending?.email} onClick={() => void resend()}>Resend email</Button>
+              <Typography variant="body2" color="text.secondary">Can't find it? Check your spam folder. The link works for 24 hours.</Typography>
+              <Button size="small" sx={{ alignSelf: "flex-start" }} onClick={() => { setPending(null); go("login"); }}>Back to log in</Button>
+            </Box>
+          ) : (
+            <>
+              {google && view !== "forgot" && <>
+                <Button variant="outlined" size="large" onClick={() => void startGoogle(setMsg)}>Continue with Google</Button>
+                <Divider sx={{ color: "text.secondary", fontSize: "0.8rem" }}>or with email</Divider>
+              </>}
+              <Box component="form" onSubmit={(e) => void submit(e)} sx={{ display: "flex", flexDirection: "column", gap: 1.75 }}>
+                {view === "login" && <>
+                  <Field label="Username or email" value={f.login} onChange={set("login")} autoFocus required autoComplete="username" />
+                  <PasswordField label="Password" value={f.password} onChange={set("password")} required autoComplete="current-password" />
+                  <Button size="small" sx={{ alignSelf: "flex-end", mt: -1 }} onClick={() => go("forgot")}>Forgot password?</Button>
+                </>}
+                {view === "signup" && <>
+                  <Field label="Username" value={f.username} onChange={set("username")} helperText="3–30 letters, numbers or _" autoFocus required autoComplete="username" />
+                  <Field label="Email" type="email" value={f.email} onChange={set("email")} required autoComplete="email" />
+                  <PasswordField label="Password" value={f.password} onChange={set("password")} helperText="At least 10 characters" required autoComplete="new-password" />
+                </>}
+                {view === "forgot" && <Field label="Email" type="email" value={f.email} onChange={set("email")} autoFocus required autoComplete="email" />}
+                <Button type="submit" variant="contained" size="large" disabled={busy}>
+                  {busy ? "Please wait…" : view === "login" ? "Log in" : view === "signup" ? "Create account" : "Send reset link"}
+                </Button>
+              </Box>
+              <Typography variant="body2" color="text.secondary" sx={{ textAlign: "center" }}>
+                {view === "login" && <>New to Buddy? <Link component="button" type="button" onClick={() => go("signup")}>Create an account</Link></>}
+                {view === "signup" && <>Already have an account? <Link component="button" type="button" onClick={() => go("login")}>Log in</Link></>}
+                {view === "forgot" && <Link component="button" type="button" onClick={() => go("login")}>Back to log in</Link>}
+              </Typography>
+            </>
+          )}
+
+          {msg && <Alert severity={msg.ok ? "success" : "error"} variant="outlined">{msg.text}</Alert>}
+          {reconnecting && <Alert severity="info" variant="outlined">Reconnecting to Buddy's account service to restore your login. It can take up to a minute to wake up.</Alert>}
         </Box>
-        <Tabs value={tab} onChange={(_, v) => { setTab(v); setMsg(null); }} variant="fullWidth">
-          <Tab value="login" label="Log in" />
-          <Tab value="signup" label="Sign up" />
-        </Tabs>
-        <Box component="form" onSubmit={(e) => void submit(e)} sx={{ display: "flex", flexDirection: "column", gap: 1.5 }}>
-          {tab === "login" && <>
-            <Field label="Username or email" value={f.login} onChange={set("login")} autoFocus required />
-            <Field label="Password" type="password" value={f.password} onChange={set("password")} required />
-          </>}
-          {tab === "signup" && <>
-            <Field label="Username" value={f.username} onChange={set("username")} helperText="3–30 letters, numbers or _" autoFocus required />
-            <Field label="Email" type="email" value={f.email} onChange={set("email")} required />
-            <Field label="Password" type="password" value={f.password} onChange={set("password")} helperText="At least 10 characters" required />
-          </>}
-          {tab === "forgot" && <>
-            <Typography variant="body2" color="text.secondary">Enter your email and we'll send a link to set a new password.</Typography>
-            <Field label="Email" type="email" value={f.email} onChange={set("email")} autoFocus required />
-          </>}
-          <Button type="submit" variant="contained" size="large" disabled={busy}>
-            {tab === "login" ? "Log in" : tab === "signup" ? "Create account" : "Send reset link"}
-          </Button>
-        </Box>
-        {tab !== "forgot"
-          ? <Button size="small" onClick={() => { setTab("forgot"); setMsg(null); }} sx={{ alignSelf: "flex-start" }}>Forgot password?</Button>
-          : <Button size="small" onClick={() => { setTab("login"); setMsg(null); }} sx={{ alignSelf: "flex-start" }}>Back to log in</Button>}
-        {google && <Divider>or</Divider>}
-        {google && <Button variant="outlined" size="large" onClick={() => void startGoogle(setMsg)}>Continue with Google</Button>}
-        {msg && <Alert severity={msg.ok ? "success" : "error"} variant="outlined">{msg.text}</Alert>}
-      </Paper>
+      </Box>
     </Box>
   );
 }
@@ -130,22 +264,6 @@ export function PickUsername() {
   );
 }
 
-/** Until the email is verified, trading (paper and live) and broker logins wait. */
-export function VerifyBanner() {
-  const account = useBuddy((s) => s.account);
-  const [msg, setMsg] = useState<string | null>(null);
-  if (account?.status !== "signed_in" || account.user.emailVerified) return null;
-  return (
-    <Alert severity="warning" variant="filled" sx={{ borderRadius: 0, alignItems: "center", position: "relative", zIndex: 3 }}
-      action={<Box sx={{ display: "flex", gap: 1 }}>
-        <Button color="inherit" size="small" onClick={() => void api("/api/account/resend", {}).then(() => setMsg("Sent. Check your inbox.")).catch((e: Error) => setMsg(e.message))}>Resend email</Button>
-        <Button color="inherit" size="small" variant="outlined" onClick={() => void accountCall("/api/account/refresh").then((s) => { if (s.status === "signed_in" && !s.user.emailVerified) setMsg("Not verified yet. Open the link in the email first."); }).catch((e: Error) => setMsg(e.message))}>I've verified</Button>
-      </Box>}>
-      Verify your email to start trading: we sent a link to {account.user.email}.{msg ? ` ${msg}` : ""}
-    </Alert>
-  );
-}
-
 /** Settings → Account. */
 export function AccountTab({ onClose }: { onClose: () => void }) {
   const account = useBuddy((s) => s.account);
@@ -160,9 +278,8 @@ export function AccountTab({ onClose }: { onClose: () => void }) {
       <Box sx={{ display: "grid", gridTemplateColumns: "max-content 1fr", gap: 1, alignItems: "center" }}>
         <Typography color="text.secondary">Username</Typography><EntityText value={u.username ?? "—"} />
         <Typography color="text.secondary">Email</Typography>
-        <Box sx={{ display: "flex", gap: 1, alignItems: "center" }}><EntityText value={u.email} /><Tag tone={u.emailVerified ? "ok" : "warn"}>{u.emailVerified ? "Verified" : "Not verified"}</Tag></Box>
+        <EntityText value={u.email} />
       </Box>
-      {!u.emailVerified && <Box><Button variant="tonal" onClick={run(() => api("/api/account/resend", {}), "Verification email sent.")}>Resend verification email</Button></Box>}
       <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap" }}>
         <Button variant="tonal" onClick={run(() => api("/api/account/forgot", { email: u.email }), "We've emailed you a link to set a new password.")}>Change password</Button>
         <Button variant="outlined" onClick={() => { onClose(); void accountCall("/api/account/logout"); }}>Log out</Button>
@@ -196,13 +313,11 @@ interface Connection { id: string; broker: string; label: string; status: string
 /** Settings → Connections when signed in: broker logins saved (encrypted) to the account. Built from the broker list. */
 export function BrokersPanel() {
   const health = useBuddy((s) => s.health);
-  const verified = useBuddy((s) => s.account?.status === "signed_in" && s.account.user.emailVerified);
   const [data, setData] = useState<{ catalog: BrokerInfo[]; connections: Connection[] } | null>(null);
   const [form, setForm] = useState<Record<string, string>>({});
   const [msg, setMsg] = useState<Msg>(null);
   const load = () => void api<{ catalog: BrokerInfo[]; connections: Connection[] }>("/api/account/brokers").then(setData).catch((e: Error) => setMsg({ ok: false, text: e.message }));
   useEffect(load, []);
-  if (!verified) return <Alert severity="info" variant="outlined">Verify your email to connect a broker.</Alert>;
   if (!data) return <Typography color="text.secondary">Loading…</Typography>;
   const redirect = `${location.origin}/api/kite/callback`;
   return (
@@ -227,7 +342,7 @@ export function BrokersPanel() {
                 const body = Object.fromEntries(b.fields.map((fl) => [fl.key, (form[`${b.id}.${fl.key}`] ?? "").trim()]).filter(([, v]) => v));
                 void api(`/api/account/brokers/${b.id}`, body).then(() => { setForm({}); setMsg({ ok: true, text: "Saved to your account." }); load(); }).catch((e: Error) => setMsg({ ok: false, text: e.message }));
               }}>Save</Button>
-              {b.id === "kite" && conn && <Button variant="outlined" href="/api/kite/login">Log in to Zerodha</Button>}
+              {b.id === "kite" && conn && <Button variant="outlined" onClick={openKiteLogin}>Log in to Zerodha</Button>}
               {conn && <Button color="error" onClick={() => void api(`/api/account/brokers/${conn.id}/delete`, {}).then(() => { setMsg({ ok: true, text: "Disconnected and removed from your account." }); load(); }).catch((e: Error) => setMsg({ ok: false, text: e.message }))}>Remove</Button>}
             </Box>
             {b.id === "kite" && <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}>

@@ -22,7 +22,7 @@ pnpm start                                  # node apps/server/dist/index.js on 
 pnpm dev                                    # server via tsx watch + vite on :5173 (proxies /api and /ws to :3000)
 pnpm --filter @buddy/web build:demo         # single-file HTML demo (apps/web/dist-demo), whole engine runs in-browser
 docker compose up --build                   # full stack incl. whisper container; `docker compose watch` for rebuild-on-change
-pnpm desktop                                # Electron app (apps/desktop/scripts/dev.mjs); signs in to buddy-accounts.onrender.com; BUDDY_ACCOUNTS_URL=http://localhost:4000 or =off
+pnpm desktop                                # Electron app (apps/desktop/scripts/dev.mjs); signs in to buddy-accounts.onrender.com; BUDDY_ACCOUNTS_URL=http://localhost:4000 to override; login is always required
 pnpm dev:accounts                           # accounts backend on :4000 (embedded Postgres unless DATABASE_URL)
 ```
 
@@ -37,13 +37,13 @@ packages/shared  Types shared by all (ParsedIntent, OrderRequest, ServerMessage/
 packages/nlu     normalize (Hinglish lexicon, Devanagari→Latin, spoken numbers) → grammar.parseCommand → ParsedIntent; InstrumentResolver (fuse.js over instrument master); mergeIntent
 packages/risk    evaluateRisk(): pure, deterministic EXECUTE / BLOCK; DEMO_RISK
 packages/broker  Broker interface + PaperBroker + MockBroker (KiteBroker lives in apps/server/src/kite)
-apps/accounts    Accounts backend: Fastify + Better Auth (email/password, username, verification, reset, Google, bearer tokens), /api/me/* per-user routes
+apps/accounts    Accounts backend: Fastify + Better Auth (email/password, username, verification, reset, Google, bearer tokens), /api/me/* per-user routes; email via Brevo HTTPS API (mailer.ts; Render free blocks SMTP), log-only without BREVO_API_KEY
 packages/db      Drizzle schema + SQL migrations (packages/db/migrations, `pnpm --filter @buddy/db generate`); Postgres via DATABASE_URL, else embedded PGlite
 packages/crypto  AES-256-GCM seal/open for broker secrets, bound to user + connection; key ring for rotation
 packages/brokers Broker adapters (adapter.ts) + Kite (kite/) + IpGuard; MarketData/indianMarketOpen live in packages/broker
 apps/desktop     Electron app (main's shell): engine.ts runs buildApp in a utilityProcess on 127.0.0.1:47321 behind the local-auth cookie lock. For accounts, main.ts keeps the session token in the Keychain (safeStorage) and passes it over the parent port, opens Google sign-in in the browser and forwards buddy://auth?ott=… to the engine; ACCOUNTS_URL comes from engine-env.ts accountsUrl() (defaults to DEFAULT_ACCOUNTS_URL)
 
-With ACCOUNTS_URL set, apps/server/src/account.ts (AccountLink) signs one user in against apps/accounts: settings, paper book (PaperBroker.exportBook/importBook), Kite credentials and the audit log come from and go to the backend; trading routes refuse until signed in. Without it the server is a single local user (settings.json), as before. State-changing requests and the websocket are refused from foreign Origins.
+With ACCOUNTS_URL set, apps/server/src/account.ts (AccountLink) signs one user in against apps/accounts: settings, paper book (PaperBroker.exportBook/importBook), Kite credentials and the audit log come from and go to the backend; every /api route except /api/account*, /api/health and /api/state refuses until signed in. Sign-in needs a verified email (Better Auth requireEmailVerification), so the UI stays on AuthScreen (log in / sign up / check your inbox) until then. Without it the server is a single local user (settings.json), as before. State-changing requests and the websocket are refused from foreign Origins.
 ```
 
 Workspace packages are consumed **as TypeScript source**: `main` points at `src/index.ts`, and each consumer aliases `@buddy/*` to the source (in `vitest.config.ts`, `apps/web/vite.config.ts` and the esbuild `--alias` flags in `apps/server/package.json`). If you add a package, add it to all three.
@@ -75,7 +75,7 @@ Conversation state is layered. Working memory is `draft`/`ask`, kept 5 min. `las
 - Lots are converted only through the instrument's lot size. Never multiply a quantity silently.
 - Each order gets a unique tag (`newTag`), and the `busy` lock prevents duplicates. On timeout, reconcile with `findByTag` and do not retry blindly.
 - Live order sends (place/modify/cancel) go through one `OrderRateLimiter` (`rateLimited` in `packages/broker`): at most 8 in any rolling second, under Kite's and SEBI's 10/s. Never batch around it.
-- LIVE mode needs `ALLOW_LIVE=true`, a connected Kite session, a matching static IP (`IpGuard`), risk limits set, and the typed "GO LIVE" via `/api/mode`. It can never be enabled by voice. `liveGate` re-checks before every live order.
+- LIVE mode needs `ALLOW_LIVE=true` (on by default in the desktop app via engine-env.ts, off for the web server/demo), a connected Kite session, risk limits set, and the typed "GO LIVE" via `/api/mode`. The static IP is optional: when one is added (`IpGuard`) it must match (mismatch or unknown blocks); when none is added it isn't checked (Zerodha rejects orders from unregistered IPs anyway). It can never be enabled by voice. `liveGate` re-checks before every live order.
 - Keys are never echoed back to the browser. Fastify logger redaction covers key fields.
 
 ## Testing

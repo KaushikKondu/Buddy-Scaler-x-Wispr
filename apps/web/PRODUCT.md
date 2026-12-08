@@ -29,7 +29,7 @@ The trader brings the market knowledge; Buddy takes care of the technology. Voic
 - Mic toggle with continuous listening while on; Silero VAD in the browser; local Whisper speech-to-text; text input fallback.
 - Follow-ups and memory ("make that 1 lot", "move it to 110"), clarifying questions for missing slots, re-asking uncertain numbers.
 - Confirmation above a user-set threshold; hard limits block with the exact limit shown.
-- Paper trading by default; live needs ALLOW_LIVE, Kite login, a matching static IP and a typed "GO LIVE".
+- Paper trading by default; live needs Kite login, risk limits and a typed "GO LIVE" (on by default in the desktop app; the web demo can't go live); a static IP is optional and checked when added.
 - Must start with no `.env` and no keys and show its main screen on port 3000.
 
 ## Brand Commitments

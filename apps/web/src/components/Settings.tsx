@@ -16,7 +16,7 @@ import Typography from "@mui/material/Typography";
 import CloseIcon from "@mui/icons-material/Close";
 import { englishVoices, micOff, micOn, speak } from "../audio";
 import { PAUSE, save, useBuddy, type PausePref } from "../store";
-import { api } from "../format";
+import { api, openKiteLogin } from "../format";
 import { DEMO } from "../socket";
 import { HealthPanel, RiskForm } from "../dashboard/panels/RiskPanels";
 import type { SettingsTab } from "../dashboard/context";
@@ -71,31 +71,33 @@ function VoiceTab() {
 function BrokerTab() {
   const health = useBuddy((s) => s.health);
   const signedIn = useBuddy((s) => s.account?.status === "signed_in");
-  const [keys, setKeys] = useState({ kiteApiKey: "", kiteApiSecret: "", anthropicApiKey: "", openaiApiKey: "" });
+  // Only the broker's keys are entered here. AI service keys (Anthropic, OpenAI) are Buddy's own and are set on the
+  // server (.env / environment), never by users.
+  const [keys, setKeys] = useState({ kiteApiKey: "", kiteApiSecret: "" });
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const saveKeys = async () => {
     const body = Object.fromEntries(Object.entries(keys).filter(([, v]) => v.trim() !== ""));
-    try { await api("/api/keys", body); setKeys({ kiteApiKey: "", kiteApiSecret: "", anthropicApiKey: "", openaiApiKey: "" }); setMsg({ ok: true, text: "Saved. Keys are stored encrypted on the server and never shown again." }); }
+    try { await api("/api/keys", body); setKeys({ kiteApiKey: "", kiteApiSecret: "" }); setMsg({ ok: true, text: "Saved. Keys are stored encrypted on the server and never shown again." }); }
     catch (e) { setMsg({ ok: false, text: (e as Error).message }); }
   };
   const redirect = `${location.origin}/api/kite/callback`;
   return (
     <Box sx={{ display: "flex", flexDirection: "column", gap: 2 }}>
       {DEMO ? (
-        <Lead>Broker keys can't be added in the web demo. It always runs paper trading on simulated prices. Run the Docker version (<code>docker compose up --build</code>) to connect Zerodha Kite, Claude and local Whisper speech-to-text.</Lead>
+        <Lead>Broker keys can't be added in the web demo. It always runs paper trading on simulated prices. Use the Buddy desktop app to connect Zerodha.</Lead>
       ) : (
         <>
           {signedIn && <BrokersPanel />}
-          <Lead>{signedIn ? "Optional keys kept on this computer:" : "All optional. Without keys Buddy runs on demo prices in paper mode. You can also set these in "}{!signedIn && <code>.env</code>}{!signedIn && "."}</Lead>
-          {!signedIn && <TextField label="Kite API key" value={keys.kiteApiKey} onChange={(e) => setKeys({ ...keys, kiteApiKey: e.target.value })} autoComplete="off" />}
-          {!signedIn && <TextField label="Kite API secret" type="password" value={keys.kiteApiSecret} onChange={(e) => setKeys({ ...keys, kiteApiSecret: e.target.value })} autoComplete="off" />}
-          <TextField label="Anthropic API key" type="password" value={keys.anthropicApiKey} onChange={(e) => setKeys({ ...keys, anthropicApiKey: e.target.value })} autoComplete="off" />
-          <TextField label="OpenAI API key" type="password" value={keys.openaiApiKey} onChange={(e) => setKeys({ ...keys, openaiApiKey: e.target.value })} autoComplete="off" placeholder="fast cloud speech-to-text" />
-          <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap" }}>
-            <Button variant="contained" onClick={() => void saveKeys()}>Save keys</Button>
-            {!signedIn && <Button variant="outlined" href="/api/kite/login" disabled={health?.kite === "not configured"}>Log in to Zerodha</Button>}
-          </Box>
-          {msg && <Alert severity={msg.ok ? "success" : "error"} variant="outlined">{msg.text}</Alert>}
+          {!signedIn && <>
+            <Lead>Optional. Without a Kite key Buddy runs on demo prices in paper mode.</Lead>
+            <TextField label="Kite API key" value={keys.kiteApiKey} onChange={(e) => setKeys({ ...keys, kiteApiKey: e.target.value })} autoComplete="off" />
+            <TextField label="Kite API secret" type="password" value={keys.kiteApiSecret} onChange={(e) => setKeys({ ...keys, kiteApiSecret: e.target.value })} autoComplete="off" />
+            <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap" }}>
+              <Button variant="contained" onClick={() => void saveKeys()}>Save keys</Button>
+              <Button variant="outlined" onClick={openKiteLogin} disabled={health?.kite === "not configured"}>Log in to Zerodha</Button>
+            </Box>
+            {msg && <Alert severity={msg.ok ? "success" : "error"} variant="outlined">{msg.text}</Alert>}
+          </>}
           {!signedIn && <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}>
             <Typography variant="body2" color="text.secondary">Kite redirect URL</Typography>
             <EntityText value={redirect} copy />
@@ -107,8 +109,28 @@ function BrokerTab() {
   );
 }
 
-function ModeTab() {
+type Check = { label: string; state: "ok" | "todo" | "optional" | "bad"; detail: string; fix?: { label: string; tab: SettingsTab } };
+
+/** What live trading needs, in plain words, with a way to fix each missing piece. */
+function liveChecklist(h: ReturnType<typeof useBuddy.getState>["health"], riskSet: boolean): Check[] {
+  const ip = h?.ipGuard ?? "not configured";
+  return [
+    h?.kite === "connected"
+      ? { label: "Zerodha connected", state: "ok", detail: "Your Kite session is active for today." }
+      : { label: "Connect Zerodha", state: "todo", detail: h?.kite === "login required" ? "Your Kite keys are saved. Log in to Zerodha for today's session." : "Add your Kite API key and secret, then log in to Zerodha.", fix: { label: "Open Connections", tab: "broker" } },
+    riskSet
+      ? { label: "Risk limits set", state: "ok", detail: "Every order is checked against them." }
+      : { label: "Set your risk limits", state: "todo", detail: "Every order is checked against them. You can use the demo limits.", fix: { label: "Open Risk limits", tab: "risk" } },
+    ip === "match" ? { label: "Static IP matches", state: "ok", detail: "Your public IP is the static IP you registered." }
+      : ip === "mismatch" ? { label: "Static IP doesn't match", state: "bad", detail: "Your public IP isn't the static IP you added. Fix it or remove it.", fix: { label: "Open Connections", tab: "broker" } }
+      : ip === "unknown" ? { label: "Couldn't check your IP", state: "bad", detail: "Buddy couldn't read your public IP. Check your internet connection." }
+      : { label: "Static IP (optional)", state: "optional", detail: "Add the static IP you registered with Zerodha to have Buddy check it before every live order.", fix: { label: "Add static IP", tab: "broker" } },
+  ];
+}
+
+function ModeTab({ onTab }: { onTab: (t: SettingsTab) => void }) {
   const health = useBuddy((s) => s.health);
+  const riskSet = useBuddy((s) => s.riskConfigured);
   const [goLive, setGoLive] = useState("");
   const [ask, setAsk] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -117,22 +139,44 @@ function ModeTab() {
     catch (e) { setMsg({ ok: false, text: (e as Error).message }); }
   };
   const live = health?.mode === "LIVE";
+  const checks = liveChecklist(health, riskSet);
+  const blocking = checks.filter((c) => c.state === "todo" || c.state === "bad");
+  const ready = !!health?.liveAllowed && blocking.length === 0;
+  const why = !health?.liveAllowed ? "Live trading isn't available in this version of Buddy."
+    : blocking.length ? `To switch to live: ${blocking.map((c) => c.label.charAt(0).toLowerCase() + c.label.slice(1)).join(", ")}.`
+    : goLive !== "GO LIVE" ? "Type GO LIVE above to unlock the button." : null;
   return (
     <Box sx={{ display: "flex", flexDirection: "column", gap: 2 }}>
       <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
         <Typography>You are in</Typography><Tag tone={live ? "error" : "accent"}>{live ? "Live" : "Paper"}</Tag><Typography>trading mode.</Typography>
       </Box>
-      <Lead>Live trading needs <code>ALLOW_LIVE=true</code>, a Zerodha login, a matching static IP and your risk limits. It can never be switched on by voice.</Lead>
-      <TextField label="Type GO LIVE" value={goLive} onChange={(e) => setGoLive(e.target.value)} placeholder="GO LIVE" autoComplete="off" />
-      <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap" }}>
-        <Button variant="contained" color="error" disabled={goLive !== "GO LIVE" || !health?.liveAllowed} onClick={() => setAsk(true)}>Switch to live</Button>
-        <Button variant="tonal" onClick={() => void setMode("PAPER")}>Back to paper</Button>
+      <Lead>Paper trading only pretends to place orders. Live trading places real orders in your Zerodha account. It can only be switched on here, never by voice.</Lead>
+      {!health?.liveAllowed ? (
+        <Alert severity="info" variant="outlined">Live trading isn't available in this version of Buddy (for example the web demo). Use the Buddy desktop app to trade live.</Alert>
+      ) : !live && (
+        <Box component="ul" sx={{ m: 0, p: 0, listStyle: "none", display: "flex", flexDirection: "column", gap: 1 }}>
+          {checks.map((c) => (
+            <Box component="li" key={c.label} sx={{ display: "flex", alignItems: "center", gap: 1.5, p: 1.25, border: 1, borderColor: "divider", borderRadius: 2 }}>
+              <Tag tone={c.state === "ok" ? "ok" : c.state === "bad" ? "error" : c.state === "todo" ? "warn" : "neutral"}>{c.state === "ok" ? "Done" : c.state === "optional" ? "Optional" : c.state === "bad" ? "Fix" : "Needed"}</Tag>
+              <Box sx={{ flex: 1 }}>
+                <Typography>{c.label}</Typography>
+                <Typography variant="body2" color="text.secondary">{c.detail}</Typography>
+              </Box>
+              {c.fix && c.state !== "ok" && <Button size="small" variant="tonal" onClick={() => onTab(c.fix!.tab)}>{c.fix.label}</Button>}
+            </Box>
+          ))}
+        </Box>
+      )}
+      {!live && health?.liveAllowed && <TextField label="Type GO LIVE" value={goLive} onChange={(e) => setGoLive(e.target.value)} placeholder="GO LIVE" autoComplete="off" disabled={!ready} />}
+      <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap", alignItems: "center" }}>
+        {!live && <Button variant="contained" color="error" disabled={!ready || goLive !== "GO LIVE"} onClick={() => setAsk(true)}>Switch to live</Button>}
+        {live && <Button variant="contained" onClick={() => void setMode("PAPER")}>Back to paper</Button>}
       </Box>
-      {!health?.liveAllowed && <Lead>Live trading is disabled on this server (ALLOW_LIVE is not true).</Lead>}
+      {!live && why && <Typography variant="body2" color="text.secondary">{why}</Typography>}
       {msg && <Alert severity={msg.ok ? "success" : "error"} variant="outlined">{msg.text}</Alert>}
       <ConfirmDialog
         open={ask} onClose={() => setAsk(false)} title="Switch to live trading?" tone="error" confirmLabel="Switch to live"
-        body="Orders will go to Zerodha with real money. Every order is still checked against your risk limits, and the static IP is checked before each one."
+        body={`Orders will go to Zerodha with real money. Every order is still checked against your risk limits${health?.ipGuard === "match" ? ", and your static IP is checked before each one" : ""}.`}
         onConfirm={() => void setMode("LIVE")}
       />
     </Box>
@@ -182,7 +226,7 @@ export function Settings({ open, tab, onTab, onClose }: { open: boolean; tab: Se
         {tab === "voice" && <VoiceTab />}
         {tab === "risk" && <Box sx={{ mx: -1.5 }}><RiskForm /></Box>}
         {tab === "broker" && <BrokerTab />}
-        {tab === "mode" && <ModeTab />}
+        {tab === "mode" && <ModeTab onTab={onTab} />}
         {tab === "display" && <DisplayTab onClose={onClose} />}
       </DialogContent>
     </Dialog>

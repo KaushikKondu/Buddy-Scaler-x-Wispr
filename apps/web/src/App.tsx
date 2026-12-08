@@ -12,7 +12,7 @@ import { DashboardContext, type DashboardActions, type SettingsTab } from "./das
 import { PAGES } from "./dashboard/panels";
 import { Grille } from "./ui/backgrounds/Grille";
 import { Tour, tourSeen } from "./tour/Tour";
-import { AuthScreen, PickUsername, VerifyBanner } from "./components/Account";
+import { AuthScreen, PickUsername } from "./components/Account";
 
 function initialPage(): string {
   try { const v = localStorage.getItem("buddy.page"); const id = v ? (JSON.parse(v) as string) : null; return PAGES.some((p) => p.id === id) ? id! : "trade"; } catch { return "trade"; }
@@ -43,14 +43,15 @@ export function App() {
     useDemoLimits: demoRisk ? () => void api("/api/risk", demoRisk).then(() => set({ riskConfigured: true, risk: demoRisk })) : undefined,
   }), [demoRisk, riskConfigured, set]);
 
-  if (account?.status === "signed_out") return <AuthScreen />;
+  // Until the server says whether accounts are on, show nothing of the terminal (no flash of the dashboard before login).
+  if (!account) return <Box sx={{ minHeight: "100vh", display: "grid", placeItems: "center", color: "text.secondary" }}>Starting Buddy…</Box>;
+  if (account.status === "signed_out") return <AuthScreen reconnecting={!!account.reconnecting} />;
   if (account?.status === "signed_in" && !account.user.username) return <PickUsername />;
 
   return (
     <DashboardContext.Provider value={actions}>
       {background && <Grille animate={!reducedMotion} />}
       <Box sx={{ minHeight: "100vh", display: "flex", flexDirection: "column", position: "relative", zIndex: 1 }}>
-        <VerifyBanner />
         <Header onSettings={() => actions.openSettings()} onAccount={() => actions.openSettings("account")} />
         <Box component="main" sx={{ flex: 1, px: 2, pt: 1, width: "100%" }}>
           <Dashboard page={page} onPage={actions.goToPage} />

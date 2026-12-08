@@ -44,15 +44,10 @@ services:
         generateValue: true
       - key: BUDDY_MASTER_KEY # encrypts broker logins: `openssl rand -base64 32`; keep a copy, losing it means reconnecting brokers
         sync: false
-      - key: SMTP_HOST
-        value: smtp.gmail.com
-      - key: SMTP_PORT
-        value: "465"
-      - key: SMTP_USER # the Gmail address that sends Buddy's emails
+      # Email goes through Brevo's HTTPS API: Render's free plan blocks SMTP ports (25, 465, 587).
+      - key: BREVO_API_KEY # Brevo → SMTP & API → API keys
         sync: false
-      - key: SMTP_PASSWORD # a Gmail app password (Google Account → Security → App passwords)
-        sync: false
-      - key: EMAIL_FROM # e.g. Buddy <you@gmail.com>
+      - key: EMAIL_FROM # a sender verified in Brevo, e.g. Buddy <you@gmail.com>
         sync: false
       - key: GOOGLE_CLIENT_ID # optional: Sign in with Google
         sync: false

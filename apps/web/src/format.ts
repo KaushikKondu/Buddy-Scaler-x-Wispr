@@ -12,3 +12,12 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
 }
 
 export { prettySymbol } from "@buddy/shared";
+
+/**
+ * Opens the Zerodha login in its own small window (the desktop app turns it into a child window), so the trading
+ * screen stays put and the window closes itself after login. Falls back to the same window if popups are blocked.
+ */
+export function openKiteLogin() {
+  const w = window.open("/api/kite/login", "buddy-kite-login", "popup,width=520,height=760");
+  if (!w) location.href = "/api/kite/login";
+}
