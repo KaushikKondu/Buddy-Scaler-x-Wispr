@@ -272,3 +272,11 @@ describe("security", () => {
     expect(open(ring2, sealed, "buddy:broker:alice:c1")).toBe("secret");
   });
 });
+
+describe("database URL", () => {
+  it("drops Neon's channel_binding option and keeps sslmode", async () => {
+    const { cleanDatabaseUrl } = await import("../packages/db/src/index.js");
+    const u = cleanDatabaseUrl("postgresql://u:p@ep-x.aws.neon.tech/neondb?sslmode=require&channel_binding=require");
+    expect(u).toBe("postgresql://u:p@ep-x.aws.neon.tech/neondb?sslmode=require");
+  });
+});

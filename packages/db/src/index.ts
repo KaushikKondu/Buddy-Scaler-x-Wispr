@@ -26,9 +26,22 @@ function migrationsFolder(): string {
  * - DATABASE_URL set (Neon, Render, docker-compose Postgres): a real Postgres server.
  * - Not set: an embedded Postgres (PGlite) in `dataDir`, or in memory for tests, so Buddy starts with no setup.
  */
+/**
+ * Connection strings copied from Neon (and some other hosts) end in `channel_binding=require`, a libpq option that
+ * postgres-js would send to the server as a setting, which fails ("unrecognized configuration parameter").
+ * postgres-js already uses SCRAM authentication and TLS (sslmode stays), so the option is dropped.
+ */
+export function cleanDatabaseUrl(url: string): string {
+  try {
+    const u = new URL(url);
+    u.searchParams.delete("channel_binding");
+    return u.toString();
+  } catch { return url; }
+}
+
 export async function openDb(opts: { url?: string; dataDir?: string } = {}): Promise<{ db: Db; kind: "postgres" | "embedded"; close: () => Promise<void> }> {
   if (opts.url) {
-    const client = postgres(opts.url, { max: 5, prepare: false });
+    const client = postgres(cleanDatabaseUrl(opts.url), { max: 5, prepare: false });
     const db = drizzlePg(client, { schema });
     await migratePg(db, { migrationsFolder: migrationsFolder() });
     return { db, kind: "postgres", close: () => client.end() };
