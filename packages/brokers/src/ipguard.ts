@@ -3,6 +3,10 @@ export class IpGuard {
   private cached: { ip: string; at: number } | undefined;
   constructor(private registered: string[], private fetchIp: () => Promise<string> = defaultFetchIp) {}
 
+  /** The static IPs registered with the broker (from settings or the user's broker connection). */
+  setRegistered(ips: string[]) { this.registered = ips; }
+  get registeredIps() { return [...this.registered]; }
+
   async check(force = false): Promise<{ status: "not configured" | "match" | "mismatch" | "unknown"; ip?: string }> {
     if (this.registered.length === 0) return { status: "not configured" };
     try {

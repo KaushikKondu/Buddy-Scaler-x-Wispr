@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DESKTOP_PORT, engineEnv, whisperArgs, WHISPER_PORT } from "../apps/desktop/src/engine-env.js";
+import { accountsUrl, DESKTOP_PORT, engineEnv, oneTimeTokenFrom, whisperArgs, WHISPER_PORT } from "../apps/desktop/src/engine-env.js";
 import { loadConfig } from "../apps/server/src/config.js";
 
 describe("desktop engine environment", () => {
@@ -32,5 +32,28 @@ describe("desktop engine environment", () => {
     expect(args[args.indexOf("--host") + 1]).toBe("127.0.0.1");
     expect(args[args.indexOf("--port") + 1]).toBe(String(WHISPER_PORT));
     expect(args[args.indexOf("-m") + 1]).toBe("/models/ggml-small-q5_1.bin");
+  });
+});
+
+describe("desktop accounts settings", () => {
+  const paths = { dataDir: "/d", webDist: "/w" };
+  it("picks the accounts URL: env, then config.json, then the built-in one; https only (http for localhost)", () => {
+    expect(accountsUrl({ BUDDY_ACCOUNTS_URL: "https://a.example/x" }, { accountsUrl: "https://b.example" }, "https://c.example")).toBe("https://a.example");
+    expect(accountsUrl({}, { accountsUrl: "https://b.example" }, "https://c.example")).toBe("https://b.example");
+    expect(accountsUrl({}, null, "https://c.example")).toBe("https://c.example");
+    expect(accountsUrl({}, null, "")).toBeUndefined();
+    expect(accountsUrl({ BUDDY_ACCOUNTS_URL: "http://evil.example" }, null)).toBeUndefined();
+    expect(accountsUrl({ BUDDY_ACCOUNTS_URL: "http://localhost:4000" }, null)).toBe("http://localhost:4000");
+  });
+  it("passes ACCOUNTS_URL to the engine only when set", () => {
+    expect(loadConfig(engineEnv({}, { ...paths, accountsUrl: "https://acc.example" })).ACCOUNTS_URL).toBe("https://acc.example");
+    expect(engineEnv({}, paths).ACCOUNTS_URL).toBeUndefined();
+  });
+  it("accepts only buddy://auth?ott=… links", () => {
+    expect(oneTimeTokenFrom("buddy://auth?ott=abcDEF123_-xyz")).toBe("abcDEF123_-xyz");
+    expect(oneTimeTokenFrom("buddy://auth?ott=a%20b%3Cscript")).toBeNull();
+    expect(oneTimeTokenFrom("buddy://other?ott=abcdefgh123")).toBeNull();
+    expect(oneTimeTokenFrom("https://auth?ott=abcdefgh123")).toBeNull();
+    expect(oneTimeTokenFrom(undefined)).toBeNull();
   });
 });

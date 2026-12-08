@@ -1,1 +1,1 @@
-{ "extends": "../../tsconfig.base.json", "compilerOptions": { "types": ["node"], "noEmit": true }, "include": ["src", "../../packages/*/src"] }
+{ "extends": "../../tsconfig.base.json", "compilerOptions": { "types": ["node"], "noEmit": true }, "include": ["src", "../../packages/shared/src", "../../packages/nlu/src", "../../packages/risk/src", "../../packages/broker/src", "../../packages/brokers/src"] }

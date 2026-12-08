@@ -21,6 +21,7 @@ import { DEMO } from "../socket";
 import { HealthPanel, RiskForm } from "../dashboard/panels/RiskPanels";
 import type { SettingsTab } from "../dashboard/context";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
+import { AccountTab, BrokersPanel } from "./Account";
 import { EntityText } from "../ui/EntityText";
 import { Tag } from "../ui/Tag";
 
@@ -69,6 +70,7 @@ function VoiceTab() {
 
 function BrokerTab() {
   const health = useBuddy((s) => s.health);
+  const signedIn = useBuddy((s) => s.account?.status === "signed_in");
   const [keys, setKeys] = useState({ kiteApiKey: "", kiteApiSecret: "", anthropicApiKey: "", openaiApiKey: "" });
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const saveKeys = async () => {
@@ -83,20 +85,21 @@ function BrokerTab() {
         <Lead>Broker keys can't be added in the web demo. It always runs paper trading on simulated prices. Run the Docker version (<code>docker compose up --build</code>) to connect Zerodha Kite, Claude and local Whisper speech-to-text.</Lead>
       ) : (
         <>
-          <Lead>All optional. Without keys Buddy runs on demo prices in paper mode. You can also set these in <code>.env</code>.</Lead>
-          <TextField label="Kite API key" value={keys.kiteApiKey} onChange={(e) => setKeys({ ...keys, kiteApiKey: e.target.value })} autoComplete="off" />
-          <TextField label="Kite API secret" type="password" value={keys.kiteApiSecret} onChange={(e) => setKeys({ ...keys, kiteApiSecret: e.target.value })} autoComplete="off" />
+          {signedIn && <BrokersPanel />}
+          <Lead>{signedIn ? "Optional keys kept on this computer:" : "All optional. Without keys Buddy runs on demo prices in paper mode. You can also set these in "}{!signedIn && <code>.env</code>}{!signedIn && "."}</Lead>
+          {!signedIn && <TextField label="Kite API key" value={keys.kiteApiKey} onChange={(e) => setKeys({ ...keys, kiteApiKey: e.target.value })} autoComplete="off" />}
+          {!signedIn && <TextField label="Kite API secret" type="password" value={keys.kiteApiSecret} onChange={(e) => setKeys({ ...keys, kiteApiSecret: e.target.value })} autoComplete="off" />}
           <TextField label="Anthropic API key" type="password" value={keys.anthropicApiKey} onChange={(e) => setKeys({ ...keys, anthropicApiKey: e.target.value })} autoComplete="off" />
           <TextField label="OpenAI API key" type="password" value={keys.openaiApiKey} onChange={(e) => setKeys({ ...keys, openaiApiKey: e.target.value })} autoComplete="off" placeholder="fast cloud speech-to-text" />
           <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap" }}>
             <Button variant="contained" onClick={() => void saveKeys()}>Save keys</Button>
-            <Button variant="outlined" href="/api/kite/login" disabled={health?.kite === "not configured"}>Log in to Zerodha</Button>
+            {!signedIn && <Button variant="outlined" href="/api/kite/login" disabled={health?.kite === "not configured"}>Log in to Zerodha</Button>}
           </Box>
           {msg && <Alert severity={msg.ok ? "success" : "error"} variant="outlined">{msg.text}</Alert>}
-          <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}>
+          {!signedIn && <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}>
             <Typography variant="body2" color="text.secondary">Kite redirect URL</Typography>
             <EntityText value={redirect} copy />
-          </Box>
+          </Box>}
         </>
       )}
       <Box sx={{ mx: -1.5 }}><HealthPanel /></Box>
@@ -161,6 +164,8 @@ function DisplayTab({ onClose }: { onClose: () => void }) {
 }
 
 export function Settings({ open, tab, onTab, onClose }: { open: boolean; tab: SettingsTab; onTab: (t: SettingsTab) => void; onClose: () => void }) {
+  const signedIn = useBuddy((s) => s.account?.status === "signed_in");
+  const tabs: Array<[SettingsTab, string]> = signedIn ? [["account", "Account"], ...TABS] : TABS;
   return (
     <Dialog open={open} onClose={onClose} maxWidth={false} fullWidth scroll="paper" slotProps={{ paper: { sx: { width: "min(56rem, calc(100% - 2rem))" } } }}>
       <DialogTitle variant="h3" sx={{ display: "flex", alignItems: "center", pr: 1 }}>
@@ -169,10 +174,11 @@ export function Settings({ open, tab, onTab, onClose }: { open: boolean; tab: Se
       </DialogTitle>
       <Box sx={{ px: 3, borderBottom: "1px solid", borderColor: "divider" }}>
         <Tabs value={tab} onChange={(_, v: SettingsTab) => onTab(v)} variant="scrollable" allowScrollButtonsMobile>
-          {TABS.map(([v, label]) => <Tab key={v} value={v} label={label} />)}
+          {tabs.map(([v, label]) => <Tab key={v} value={v} label={label} />)}
         </Tabs>
       </Box>
       <DialogContent sx={{ minHeight: "min(24rem, 60vh)" }}>
+        {tab === "account" && <AccountTab onClose={onClose} />}
         {tab === "voice" && <VoiceTab />}
         {tab === "risk" && <Box sx={{ mx: -1.5 }}><RiskForm /></Box>}
         {tab === "broker" && <BrokerTab />}

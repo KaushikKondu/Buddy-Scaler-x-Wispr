@@ -33,5 +33,20 @@ services:
         WHISPER_MODEL: small-q5_1
     restart: unless-stopped
 
+  # Optional, for developing the accounts backend: `docker compose --profile accounts up -d postgres`
+  # then DATABASE_URL=postgres://buddy:buddy@localhost:5432/buddy pnpm dev:accounts
+  postgres:
+    image: postgres:16-alpine
+    profiles: [accounts]
+    environment:
+      POSTGRES_USER: buddy
+      POSTGRES_PASSWORD: buddy
+      POSTGRES_DB: buddy
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+
 volumes:
   buddy-data:
+  pg-data:

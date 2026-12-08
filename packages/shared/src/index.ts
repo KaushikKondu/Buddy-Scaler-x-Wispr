@@ -52,7 +52,7 @@ export interface ParsedIntent {
 }
 
 /** Bumped with every change; shown in the UI and /api/health so a stale server or page is obvious. */
-export const BUDDY_VERSION = "1.1.3 · 8 Dec 2026";
+export const BUDDY_VERSION = "1.2.0 · 8 Dec 2026";
 
 /**
  * Order defaults, used whenever the trader doesn't say otherwise. Out of the box: intraday, market order,
@@ -187,6 +187,10 @@ export interface OrderCard {
   reason?: string;
 }
 
+/** The signed-in Buddy account (desktop app). "disabled" = no accounts service configured: single local user. */
+export interface AccountUser { id: string; email: string; emailVerified: boolean; username: string | null; name: string }
+export type AccountState = { status: "disabled" } | { status: "signed_out" } | { status: "signed_in"; user: AccountUser };
+
 /** How long a command took: speech-to-text, and from hearing it to Buddy's answer (order placed, if any). */
 export interface Timing { sttMs?: number; stt?: "cloud" | "local"; totalMs: number }
 
@@ -204,6 +208,8 @@ export type ServerMessage =
   | { type: "risk"; settings: RiskSettings; dailyLossUsed: number }
   /** Working memory made visible: the order being built and what is still missing. */
   | { type: "draft"; text: string | null }
+  /** The signed-in account changed (log in, log out, email verified). */
+  | { type: "account"; account: AccountState }
   /** One pipeline stage's outcome for the latest command (drives the Flow diagram). Display only. */
   | { type: "trace"; stage: TraceStage; status: TraceStatus; detail?: string };
 

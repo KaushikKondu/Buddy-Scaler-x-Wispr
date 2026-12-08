@@ -1,5 +1,5 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": { "jsx": "react-jsx", "lib": ["ES2022", "DOM", "DOM.Iterable"], "types": [], "noEmit": true, "noUncheckedIndexedAccess": false },
-  "include": ["src", "../../packages/*/src"]
+  "include": ["src", "../../packages/shared/src", "../../packages/nlu/src", "../../packages/risk/src", "../../packages/broker/src"]
 }

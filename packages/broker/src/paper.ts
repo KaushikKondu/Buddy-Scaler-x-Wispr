@@ -1,6 +1,12 @@
 import type { Instrument, Margins, Order, OrderRequest, Position, Product } from "@buddy/shared";
 import type { Broker, OrderChanges } from "./types.js";
 
+/** The paper book as saved to the user's account (orders + positions). */
+export interface PaperBook {
+  orders: Array<{ tag: string; symbol: string; exchange: string; side: "BUY" | "SELL"; quantity: number; orderType: string; product: string; price: number | null; triggerPrice: number | null; status: string; filledQuantity: number; averagePrice: number; createdAt?: string }>;
+  positions: Array<{ symbol: string; exchange: string; product: string; quantity: number; averagePrice: number; realised: number }>;
+}
+
 interface Pos {
   instrument: Instrument;
   product: Product;
@@ -127,6 +133,38 @@ export class PaperBroker implements Broker {
     this.emit();
     return { ...o };
   }
+
+  /** The whole book, to save to the user's account. */
+  exportBook(): PaperBook {
+    return {
+      orders: this.orderList.map((o) => ({
+        tag: o.tag, symbol: o.tradingsymbol, exchange: o.exchange, side: o.side, quantity: o.quantity, orderType: o.orderType, product: o.product,
+        price: o.price, triggerPrice: o.triggerPrice, status: o.status, filledQuantity: o.filledQuantity, averagePrice: o.averagePrice, createdAt: o.timestamp,
+      })),
+      positions: [...this.pos.values()].map((p) => ({ symbol: p.instrument.tradingsymbol, exchange: p.instrument.exchange, product: p.product, quantity: p.quantity, averagePrice: p.averagePrice, realised: p.realised })),
+    };
+  }
+
+  /** Replaces the book with one loaded from the user's account (symbols unknown today, e.g. expired, are dropped). */
+  importBook(book: PaperBook) {
+    this.orderList = [];
+    this.pos.clear();
+    for (const o of [...book.orders].sort((a, b) => (a.createdAt ?? "").localeCompare(b.createdAt ?? ""))) {
+      this.orderList.push({
+        id: `PAPER-${++this.seq}`, tag: o.tag, tradingsymbol: o.symbol, exchange: o.exchange as Order["exchange"], side: o.side, quantity: o.quantity,
+        filledQuantity: o.filledQuantity, averagePrice: o.averagePrice, price: o.price, triggerPrice: o.triggerPrice,
+        orderType: o.orderType as Order["orderType"], product: o.product as Product, status: o.status as Order["status"], timestamp: o.createdAt ?? this.clock().toISOString(),
+      });
+    }
+    for (const p of book.positions) {
+      const ins = this.instrument(p.symbol);
+      if (ins) this.pos.set(this.key(p.symbol, p.product as Product), { instrument: ins, product: p.product as Product, quantity: p.quantity, averagePrice: p.averagePrice, realised: p.realised });
+    }
+    this.emit();
+  }
+
+  /** Empties the book (Reset paper account). */
+  reset() { this.orderList = []; this.pos.clear(); this.emit(); }
 
   /** Called on every price tick so resting limit and stop orders can fill. */
   onTick(symbol: string, ltp: number) {

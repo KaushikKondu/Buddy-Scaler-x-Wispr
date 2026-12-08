@@ -16,14 +16,39 @@ docker compose up --build        # or: bash start-buddy.sh
 - Open it on **localhost** so the browser allows the microphone. On any other host the mic is disabled and text input still works.
 - The first build downloads a ~190 MB multilingual Whisper model for speech-to-text.
 - Click **Use demo limits** (or set your own in Settings → Risk limits). Orders are blocked until risk limits exist.
+- The web version is a single local user. Accounts are for the desktop app.
+
+## Desktop app (Electron)
+
+```bash
+pnpm install
+pnpm --filter @buddy/desktop whisper   # once: local speech-to-text (whisper.cpp) into apps/desktop/vendor
+pnpm desktop                           # run the app
+pnpm --filter @buddy/desktop dist      # Buddy.dmg into apps/desktop/release
+```
+
+- **Accounts:** give the app the accounts backend's address once: at build time (`BUDDY_ACCOUNTS_URL=https://… pnpm --filter @buddy/desktop dist`), in `~/Library/Application Support/Buddy/config.json` as `{"accountsUrl": "https://…"}`, or with `BUDDY_ACCOUNTS_URL` when starting it. Buddy then opens on a log-in / sign-up screen, and each user's settings, paper trades and broker logins are kept in their account; the session token is kept in the macOS Keychain. Without an address, Buddy is a single local user and keeps everything on the Mac.
+- **Google sign-in** opens in your browser and comes back to the app through a `buddy://` link.
+- **Kite redirect URL** to register in the Kite developer console: `http://127.0.0.1:47321/api/kite/callback`.
+- Live orders go from your Mac, so they leave from your own registered static IP.
 
 ## Host it free (Render)
 
+`render.yaml` deploys two services: **buddy**, the web version as a public paper-trading demo, and **buddy-accounts**, the accounts backend the desktop app signs in to.
+
+### Web demo
+
 1. Sign in at [render.com](https://render.com) with GitHub (no card needed for the free plan).
-2. **New → Blueprint**, pick this repository. Render reads `render.yaml` and builds the Dockerfile.
+2. **New → Blueprint**, pick this repository. Render reads `render.yaml`.
 3. Leave `OPENAI_API_KEY` empty (or add one for faster voice) and click **Apply**. You get a public `https://buddy-….onrender.com` link.
 
-The hosted copy is paper trading on demo prices: live orders can only come from your own machine and static IP. The free plan is too small for the local Whisper model, so the mic uses the browser's speech recognition (Chrome or Edge). Free services sleep after 15 minutes without visits and take about a minute to wake. Settings reset when it sleeps. Buddy has no login, so anyone with the link can use it: don't add your Kite keys to a public copy.
+The hosted copy is paper trading on demo prices: live orders can only come from your own machine and static IP. The free plan is too small for the local Whisper model, so the mic uses the browser's speech recognition (Chrome or Edge). Free services sleep after 15 minutes without visits and take about a minute to wake. Settings reset when it sleeps. The web demo has no login, so anyone with the link can use it: don't add your Kite keys to a public copy.
+
+### Accounts backend
+
+1. Create a free Postgres at [neon.tech](https://neon.tech) and copy its connection string.
+2. In the same Blueprint, fill in `DATABASE_URL`, `BUDDY_MASTER_KEY` (`openssl rand -base64 32`, keep a copy), and the Gmail settings (`SMTP_USER`, `SMTP_PASSWORD` = a Gmail app password, `EMAIL_FROM`). Google sign-in is optional (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`; redirect URI `https://<accounts address>/api/auth/callback/google`).
+3. Use the service's `https://buddy-accounts-….onrender.com` address as the desktop app's accounts URL.
 
 ## What works without keys
 
@@ -59,7 +84,7 @@ Copy `.env.example` to `.env` to add keys, or paste them in **Settings → Broke
 ## How it works
 
 ```
-Browser (localhost:3000)                 buddy container (port 3000)                    whisper container
+Buddy window (Electron)                  Buddy server inside the app (127.0.0.1:47321)   whisper.cpp (Metal) in the app
 mic toggle → Silero VAD → WAV ──WS──▶  speech → OpenAI Whisper API (if key) or ─────▶  whisper.cpp server
                                         rules parser (Hinglish lexicon, numbers)        (multilingual model)
                                         → Claude fallback (only if key set, JSON only)
@@ -88,12 +113,38 @@ Safety rules built into the code:
 pnpm install
 pnpm test          # 99 unit + end-to-end tests (mock/paper broker, no real money)
 pnpm build
-pnpm start         # http://localhost:3000 (speech needs a whisper server at WHISPER_URL)
+pnpm start         # the Buddy server alone on http://localhost:3000 (speech needs a whisper server at WHISPER_URL)
 ```
 
 On a Mac you can run whisper.cpp natively with Metal for much faster speech-to-text and point `WHISPER_URL` at it.
 
-Layout: `apps/server` (Fastify, conversation engine, Kite, speech), `apps/web` (React dashboard), `packages/nlu` (normalizer, grammar, resolver), `packages/risk`, `packages/broker` (paper, mock), `docker/whisper`.
+Layout: `apps/server` (Fastify, conversation engine, Kite, speech), `apps/web` (React dashboard), `packages/nlu` (normalizer, grammar, resolver), `packages/risk`, `packages/broker` (paper, mock, market types), `packages/brokers` (broker adapters: Kite), `apps/desktop` (Electron), `apps/accounts` (accounts backend), `packages/db`, `packages/crypto`.
+
+## Accounts backend (`apps/accounts`)
+
+Sign up with username, email and password, email verification, login by username or email, forgot/reset password, Google sign-in for the desktop app, and per-user settings, paper trades, broker connections and audit log. Broker secrets are encrypted (AES-256-GCM).
+
+```bash
+pnpm dev:accounts                # http://localhost:4000, no setup needed
+curl localhost:4000/api/health   # database, email and Google status
+```
+
+With nothing configured it uses an embedded Postgres (PGlite) in `BUDDY_DATA_DIR/db`, prints emails to its log, hides Google sign-in, and generates `AUTH_SECRET` and `BUDDY_MASTER_KEY` into the data folder. For real hosting set `DATABASE_URL` (e.g. Neon), `AUTH_SECRET`, `BUDDY_MASTER_KEY`, `ACCOUNTS_PUBLIC_URL`, the `SMTP_*` settings (Gmail works with an app password) and, for Google, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. See `.env.example`.
+
+| Route | What it does |
+| --- | --- |
+| `POST /api/auth/sign-up/email` | `{email, password, name, username}`; sends the verification email |
+| `POST /api/login` | `{login, password}`; login is a username or an email; returns a bearer token |
+| `POST /api/auth/request-password-reset`, `POST /api/auth/reset-password` | Forgot and reset password |
+| `GET /desktop/google` | Google sign-in in the system browser, handed back to the app as `buddy://auth?ott=…` |
+| `GET/PUT /api/me/settings` | Risk limits, order defaults, kill switch |
+| `GET/PUT/DELETE /api/me/paper` | Paper orders and positions; DELETE resets the paper account |
+| `GET /api/brokers`, `GET /api/me/brokers`, `PUT /api/me/brokers/:broker` | Supported brokers and the user's connections (secrets encrypted, never listed) |
+| `GET /api/me/brokers/:id/credentials` | Decrypted credentials, only for the owner's signed-in app |
+| `POST/GET /api/me/audit` | Order and settings history reported by the app |
+| `DELETE /api/me` | Deletes the account and everything in it |
+
+The desktop app authenticates with `Authorization: Bearer <token>`. Trading-related routes need a verified email.
 
 ## Compliance
 

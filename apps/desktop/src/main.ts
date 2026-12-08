@@ -9,14 +9,20 @@
  * 127.0.0.1:47322. If that is missing or fails, Buddy still runs; only voice is unavailable.
  *
  * The window is a plain sandboxed web page: no preload, no Node, no IPC. Trading stays inside the engine.
+ *
+ * Accounts (when an accounts URL is configured, see accountsUrl() in engine-env.ts): the session token is kept in
+ * the macOS Keychain (safeStorage) by this process and handed to the engine over its private port. Google sign-in
+ * runs in the system browser, which comes back through the buddy:// link; the one-time token goes to the engine.
  */
-import { app, BrowserWindow, dialog, session, shell, systemPreferences, utilityProcess, type UtilityProcess } from "electron";
+import { app, BrowserWindow, dialog, safeStorage, session, shell, systemPreferences, utilityProcess, type UtilityProcess } from "electron";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DESKTOP_COOKIE } from "../../server/src/local-auth.js";
-import { desktopOrigin, desktopToken, engineEnv, whisperArgs, whisperUrl } from "./engine-env.js";
+import { accountsUrl, desktopOrigin, desktopToken, engineEnv, oneTimeTokenFrom, whisperArgs, whisperUrl } from "./engine-env.js";
+
+declare const __BUDDY_ACCOUNTS_URL__: string | undefined; // set by scripts/build.mjs from BUDDY_ACCOUNTS_URL at build time
 
 const here = import.meta.dirname;
 // Per-launch secret: only this app's window gets it (as an HttpOnly cookie); the engine refuses /api and /ws without it.
@@ -25,6 +31,36 @@ let engine: UtilityProcess | null = null;
 let whisper: ChildProcess | null = null;
 let win: BrowserWindow | null = null;
 let quitting = false;
+let engineReady = false;
+let pendingOtt: string | null = null;
+
+/** <userData>/config.json: optional { "accountsUrl": "https://…" } to point an installed app at another backend. */
+function fileConfig(): { accountsUrl?: unknown } | null {
+  try { return JSON.parse(readFileSync(join(app.getPath("userData"), "config.json"), "utf8")); } catch { return null; }
+}
+const accounts = () => accountsUrl(process.env, fileConfig(), typeof __BUDDY_ACCOUNTS_URL__ === "string" ? __BUDDY_ACCOUNTS_URL__ : undefined);
+
+/** Account session token, encrypted with the Keychain. Without Keychain encryption it stays in memory only (sign in each launch). */
+const tokenFile = () => join(app.getPath("userData"), "account-token.bin");
+let memoryToken: string | undefined;
+function loadAccountToken(): string | undefined {
+  if (!safeStorage.isEncryptionAvailable()) return memoryToken;
+  try { return safeStorage.decryptString(readFileSync(tokenFile())); } catch { return undefined; }
+}
+function saveAccountToken(t: string | null) {
+  if (!safeStorage.isEncryptionAvailable()) { memoryToken = t ?? undefined; return; }
+  if (t) writeFileSync(tokenFile(), safeStorage.encryptString(t), { mode: 0o600 });
+  else rmSync(tokenFile(), { force: true });
+}
+
+/** A buddy://auth?ott=… link from the browser after Google sign-in. Queued until the engine is up. */
+function handleLink(link: string | undefined) {
+  const ott = oneTimeTokenFrom(link);
+  if (!ott) return;
+  if (engine && engineReady) engine.postMessage({ type: "google", ott });
+  else pendingOtt = ott;
+  if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
+}
 
 /** The built web UI: inside the app bundle when packaged, apps/web/dist in the repo during development. */
 function webDist(): string {
@@ -73,13 +109,23 @@ function startEngine(): Promise<number> {
     // Packaged: engine.mjs is unpacked from app.asar (see asarUnpack in package.json) so it runs as a normal file.
     const script = join(here, "engine.mjs").replace(/app\.asar([\\/])/, "app.asar.unpacked$1");
     engine = utilityProcess.fork(script, [], {
-      env: engineEnv(process.env, { dataDir: app.getPath("userData"), webDist: dist }),
+      env: engineEnv(process.env, { dataDir: app.getPath("userData"), webDist: dist, accountsUrl: accounts() }),
       serviceName: "Buddy engine",
       stdio: "inherit",
     });
-    engine.postMessage({ type: "auth", token });
-    engine.on("message", (m: { type?: string; port?: number; code?: string; message?: string }) => {
-      if (m?.type === "ready" && m.port) resolve(m.port);
+    engine.postMessage({ type: "auth", token, accountToken: loadAccountToken() });
+    engine.on("message", (m: { type?: string; port?: number; code?: string; message?: string; token?: string | null; url?: string }) => {
+      if (m?.type === "ready" && m.port) {
+        engineReady = true;
+        if (pendingOtt) { engine?.postMessage({ type: "google", ott: pendingOtt }); pendingOtt = null; }
+        resolve(m.port);
+      }
+      if (m?.type === "account-token") saveAccountToken(typeof m.token === "string" ? m.token : null);
+      // Only the accounts backend's own pages (Google sign-in) may be opened from the engine.
+      if (m?.type === "open-external" && typeof m.url === "string") {
+        const base = accounts();
+        try { if (base && new URL(m.url).origin === base) void shell.openExternal(m.url); } catch { /* ignore */ }
+      }
       if (m?.type === "error") reject(new Error(m.code === "EADDRINUSE" ? "Port 47321 is already in use. Is Buddy already running?" : m.message));
     });
     engine.on("exit", (code) => {
@@ -136,7 +182,15 @@ function stopEngine(): Promise<void> {
 // One Buddy at a time: a second copy would fight over the port and the data folder.
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
-  app.on("second-instance", () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
+  // buddy:// links (Google sign-in hand-back). macOS delivers them as open-url; Windows/Linux start a second copy.
+  if (process.defaultApp && process.argv[1]) app.setAsDefaultProtocolClient("buddy", process.execPath, [process.argv[1]]);
+  else app.setAsDefaultProtocolClient("buddy");
+  app.on("open-url", (e, url) => { e.preventDefault(); handleLink(url); });
+  handleLink(process.argv.find((a) => a.startsWith("buddy://")));
+  app.on("second-instance", (_e, argv) => {
+    handleLink(argv.find((a) => a.startsWith("buddy://")));
+    if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
+  });
   app.whenReady().then(async () => {
     if (process.platform === "darwin") await systemPreferences.askForMediaAccess("microphone").catch(() => false);
     try {

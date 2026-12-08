@@ -9,7 +9,13 @@ COPY packages/shared/package.json packages/shared/
 COPY packages/nlu/package.json packages/nlu/
 COPY packages/risk/package.json packages/risk/
 COPY packages/broker/package.json packages/broker/
-RUN pnpm install --frozen-lockfile
+COPY packages/brokers/package.json packages/brokers/
+COPY packages/db/package.json packages/db/
+COPY packages/crypto/package.json packages/crypto/
+COPY apps/accounts/package.json apps/accounts/
+COPY apps/desktop/package.json apps/desktop/
+# Only what the Buddy server and web UI need (not the desktop app's Electron or the accounts backend).
+RUN pnpm install --frozen-lockfile --filter "@buddy/server..." --filter "@buddy/web..."
 COPY . .
 RUN pnpm build
 

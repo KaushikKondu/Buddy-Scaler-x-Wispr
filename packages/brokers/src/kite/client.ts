@@ -2,8 +2,7 @@ import dns from "node:dns";
 import { KiteConnect, KiteTicker } from "kiteconnect";
 import type { Connect, Ticker } from "kiteconnect";
 import type { Exchange, Instrument, InstrumentType, Margins, Order, OrderRequest, OrderStatus, Position } from "@buddy/shared";
-import { BrokerError, type Broker, type OrderChanges } from "@buddy/broker";
-import { indianMarketOpen, type MarketData } from "../market/types.js";
+import { BrokerError, indianMarketOpen, type Broker, type MarketData, type OrderChanges } from "@buddy/broker";
 
 // Prefer IPv4 so orders leave from the registered static IPv4 address.
 dns.setDefaultResultOrder("ipv4first");

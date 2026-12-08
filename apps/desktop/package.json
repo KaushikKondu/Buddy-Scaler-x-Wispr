@@ -17,6 +17,7 @@
   },
   "devDependencies": {
     "@buddy/broker": "workspace:*",
+    "@buddy/brokers": "workspace:*",
     "@buddy/nlu": "workspace:*",
     "@buddy/risk": "workspace:*",
     "@buddy/server": "workspace:*",
@@ -53,6 +54,14 @@
       }
     ],
     "npmRebuild": false,
+    "protocols": [
+      {
+        "name": "Buddy sign-in",
+        "schemes": [
+          "buddy"
+        ]
+      }
+    ],
     "mac": {
       "category": "public.app-category.finance",
       "target": [
