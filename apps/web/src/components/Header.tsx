@@ -51,6 +51,11 @@ export function Header({ onSettings, onAccount }: { onSettings: () => void; onAc
           </Button>
         )}
         <Tooltip title="Take the tour"><IconButton aria-label="Take the tour" onClick={() => set({ tourOpen: true, tourStep: 0 })} sx={{ color: "text.secondary" }}><HelpIcon fontSize="small" /></IconButton></Tooltip>
+        {account?.status === "signed_in" && account.syncing && (
+          <Box component="span" sx={{ display: { xs: "none", sm: "inline-flex" } }}>
+            <Tag tone="neutral" dot title="Buddy opened from this Mac's saved copy and is confirming your login with the account server. Paper trading works; live trading unlocks when it answers.">Syncing account</Tag>
+          </Box>
+        )}
         {account?.status === "signed_in" && (
           <Button color="inherit" startIcon={<PersonIcon fontSize="small" />} onClick={onAccount} sx={{ color: "text.secondary", flex: "none", textTransform: "none" }}>
             <Box component="span" sx={{ display: { xs: "none", sm: "inline" } }}>{account.user.username ?? account.user.email}</Box>
