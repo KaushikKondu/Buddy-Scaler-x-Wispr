@@ -25,14 +25,19 @@ export function desktopToken(env: NodeJS.ProcessEnv, random: () => string): stri
   return given && /^[0-9a-f]{64}$/.test(given) ? given : random();
 }
 
+/** Buddy's hosted accounts backend (render.yaml: buddy-accounts). Used unless something else is configured. */
+export const DEFAULT_ACCOUNTS_URL = "https://buddy-accounts.onrender.com";
+
 /**
  * The accounts backend this app signs in to. First match wins: BUDDY_ACCOUNTS_URL, then "accountsUrl" in
- * <userData>/config.json, then the URL baked in at build time. None: Buddy runs as one local user, as before.
+ * <userData>/config.json, then one baked in at build time, then DEFAULT_ACCOUNTS_URL.
+ * "off" (in either place) runs Buddy as one local user with no login, as before accounts existed.
  * Must be https (http only for localhost, for development).
  */
 export function accountsUrl(env: NodeJS.ProcessEnv, fileConfig: { accountsUrl?: unknown } | null, builtIn?: string): string | undefined {
-  const pick = [env.BUDDY_ACCOUNTS_URL, fileConfig?.accountsUrl, builtIn].find((v): v is string => typeof v === "string" && v.trim() !== "");
-  if (!pick) return undefined;
+  const pick = [env.BUDDY_ACCOUNTS_URL, fileConfig?.accountsUrl, builtIn, DEFAULT_ACCOUNTS_URL]
+    .find((v): v is string => typeof v === "string" && v.trim() !== "");
+  if (!pick || pick.trim().toLowerCase() === "off") return undefined;
   let u: URL;
   try { u = new URL(pick.trim()); } catch { return undefined; }
   const local = u.hostname === "localhost" || u.hostname === "127.0.0.1";

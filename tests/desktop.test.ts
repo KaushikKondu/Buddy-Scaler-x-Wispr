@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { accountsUrl, DESKTOP_PORT, engineEnv, oneTimeTokenFrom, whisperArgs, WHISPER_PORT } from "../apps/desktop/src/engine-env.js";
+import { accountsUrl, DEFAULT_ACCOUNTS_URL, DESKTOP_PORT, engineEnv, oneTimeTokenFrom, whisperArgs, WHISPER_PORT } from "../apps/desktop/src/engine-env.js";
 import { loadConfig } from "../apps/server/src/config.js";
 
 describe("desktop engine environment", () => {
@@ -37,11 +37,14 @@ describe("desktop engine environment", () => {
 
 describe("desktop accounts settings", () => {
   const paths = { dataDir: "/d", webDist: "/w" };
-  it("picks the accounts URL: env, then config.json, then the built-in one; https only (http for localhost)", () => {
+  it("picks the accounts URL: env, then config.json, then the build, then Buddy's hosted one; 'off' for no login", () => {
     expect(accountsUrl({ BUDDY_ACCOUNTS_URL: "https://a.example/x" }, { accountsUrl: "https://b.example" }, "https://c.example")).toBe("https://a.example");
     expect(accountsUrl({}, { accountsUrl: "https://b.example" }, "https://c.example")).toBe("https://b.example");
     expect(accountsUrl({}, null, "https://c.example")).toBe("https://c.example");
-    expect(accountsUrl({}, null, "")).toBeUndefined();
+    expect(accountsUrl({}, null, "")).toBe(DEFAULT_ACCOUNTS_URL);
+    expect(accountsUrl({}, null)).toBe("https://buddy-accounts.onrender.com");
+    expect(accountsUrl({ BUDDY_ACCOUNTS_URL: "off" }, null)).toBeUndefined();
+    expect(accountsUrl({}, { accountsUrl: "OFF" })).toBeUndefined();
     expect(accountsUrl({ BUDDY_ACCOUNTS_URL: "http://evil.example" }, null)).toBeUndefined();
     expect(accountsUrl({ BUDDY_ACCOUNTS_URL: "http://localhost:4000" }, null)).toBe("http://localhost:4000");
   });
