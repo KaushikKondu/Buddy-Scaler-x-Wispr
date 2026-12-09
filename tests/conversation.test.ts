@@ -177,6 +177,12 @@ describe("memory layers", () => {
     expect(await say("buy nifty 24000 ce 24 lots carry forward market")).toMatch(/can't place this.*make it 1 lot/);
     expect(await say("instead of 24 by 1 lot")).toMatch(/Bought 75 NIFTY 24000 CE/);
   });
+  it("a closed market just says so, without suggesting a smaller order", async () => {
+    (ctx.market() as DemoMarket).isOpen = () => false;
+    const r = await say("buy nifty 24000 ce 1 lot market");
+    expect(r).toMatch(/market is closed right now\. Try again when it opens\./);
+    expect(r).not.toMatch(/1 lot|tomorrow/);
+  });
   it("'please one quantity' after a block keeps the instrument and asks for a valid lot", async () => {
     await say("buy nifty 24000 ce 24 lots carry forward market");
     expect(await say("please one quantity")).toMatch(/multiple of the lot size, 75/);

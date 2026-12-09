@@ -54,6 +54,9 @@ export class KiteMarket implements MarketData {
   private listeners: Array<(s: string, p: number) => void> = [];
   private ticker: Ticker | undefined;
   private subscribed = new Set<number>();
+  private stopped = false;
+  private retries = 0;
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
   orderUpdate: ((o: unknown) => void) | undefined;
 
   constructor(private kc: Connect, private apiKey: string, private accessToken: string) {}
@@ -70,7 +73,12 @@ export class KiteMarket implements MarketData {
     }));
     for (const i of this.list) { this.bySymbol.set(i.tradingsymbol, i); this.byToken.set(i.instrumentToken, i.tradingsymbol); }
     const t = new KiteTicker({ api_key: this.apiKey, access_token: this.accessToken });
-    t.autoReconnect(true, 10, 5);
+    // Never let kiteconnect reconnect by itself: once it gives up, or after our own disconnect(), its
+    // attemptReconnection() calls process.exit(1) and takes the whole engine down. We reconnect here instead.
+    t.autoReconnect(false);
+    // "close" as well as "disconnect": the library ignores close events of sockets after its first one.
+    t.on("close", () => this.reconnectLater());
+    t.on("disconnect", () => this.reconnectLater());
     t.on("ticks", (ticks: Array<{ instrument_token: number; last_price: number }>) => {
       for (const tk of ticks) {
         const sym = this.byToken.get(tk.instrument_token);
@@ -80,7 +88,7 @@ export class KiteMarket implements MarketData {
       }
     });
     t.on("order_update", (o: unknown) => this.orderUpdate?.(o));
-    t.on("connect", () => { if (this.subscribed.size) { const tokens = [...this.subscribed]; t.subscribe(tokens); t.setMode("ltp", tokens); } });
+    t.on("connect", () => { this.retries = 0; if (this.subscribed.size) { const tokens = [...this.subscribed]; t.subscribe(tokens); t.setMode("ltp", tokens); } });
     t.connect();
     this.ticker = t;
   }
@@ -103,7 +111,23 @@ export class KiteMarket implements MarketData {
   }
   onTick(cb: (s: string, p: number) => void) { this.listeners.push(cb); }
   isOpen(ins: Instrument, now?: Date) { return indianMarketOpen(ins, now); }
-  stop() { this.ticker?.disconnect(); }
+  /** Reconnects the price feed with back-off (1 s, 2 s, 4 s … up to 30 s) until it is back or stop() is called. */
+  private reconnectLater() {
+    if (this.stopped || this.retryTimer || !this.ticker) return;
+    const delay = Math.min(30_000, 1000 * 2 ** Math.min(this.retries, 5));
+    this.retries++;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      if (!this.stopped) this.ticker?.connect();
+    }, delay);
+    this.retryTimer.unref?.();
+  }
+  stop() {
+    this.stopped = true;
+    clearTimeout(this.retryTimer); this.retryTimer = undefined;
+    this.ticker?.autoReconnect(false);
+    this.ticker?.disconnect();
+  }
 }
 
 export class KiteBroker implements Broker {

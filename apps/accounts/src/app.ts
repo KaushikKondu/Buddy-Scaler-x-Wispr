@@ -146,8 +146,19 @@ export async function buildAccountsApp(opts: AccountsAppOptions = {}): Promise<A
         return reply.code(403).send({ error: "verify_email", message: "Verify your email to continue. We sent a link to your inbox.", email });
       }
     }
-    // One message for every other failure, so the answer never reveals whether an account exists.
-    if (res.status === 401 || res.status === 400 || res.status === 403) return reply.code(401).send({ error: "invalid_login", message: "Wrong username, email or password." });
+    // Say exactly what is wrong: no such account, or the wrong password. This does reveal whether an account
+    // exists (a deliberate choice for clearer messages); Better Auth's rate limit still slows guessing.
+    if (res.status === 401 || res.status === 400 || res.status === 403) {
+      const [found] = await db.select({ id: user.id }).from(user)
+        .where("email" in body ? eq(user.email, body.email as string) : eq(user.username, body.username as string)).limit(1);
+      if (!found) {
+        // 401, not 404: the app reads any 404 as "account server is outdated".
+        return reply.code(401).send("email" in body
+          ? { error: "no_account", message: "No account uses that email. Check it, or sign up." }
+          : { error: "no_account", message: "No account has that username. Check it, or sign up." });
+      }
+      return reply.code(401).send({ error: "wrong_password", message: "Incorrect password." });
+    }
     if (!res.ok) return forward(reply, res);
     return signedIn(req, reply, res);
   });

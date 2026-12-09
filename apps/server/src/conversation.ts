@@ -799,9 +799,13 @@ export class Conversation {
     if (decision.verdict === "BLOCK") {
       this.d.send({ type: "orderCard", card: null });
       this.last = { draft: memory, at: this.now(), outcome: "blocked" };
-      const hint = decision.reasons.some((r) => r.includes("maximum order value"))
-        ? ` You can change the order, for example "make it 1 lot", or raise the limit: "set max order value to 20 lakh".`
-        : ` You can change it, for example "make it 1 lot".`;
+      // Suggest a smaller order only when size is what blocked it; it doesn't help a closed market,
+      // the kill switch, a restricted symbol or the daily loss limit.
+      const tooBig = decision.reasons.some((r) => /maximum order value|lots per order|^Quantity \d/.test(r));
+      const hint = !tooBig ? ""
+        : decision.reasons.some((r) => r.includes("maximum order value"))
+          ? ` You can change the order, for example "make it 1 lot", or raise the limit: "set max order value to 20 lakh".`
+          : ` You can change it, for example "make it 1 lot".`;
       return this.reply(`I can't place this. ${decision.reasons.join(" ")}${hint}`, "error");
     }
     const card: OrderCard = {

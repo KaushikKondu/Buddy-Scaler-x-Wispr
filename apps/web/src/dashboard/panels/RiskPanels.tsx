@@ -38,21 +38,29 @@ export function RiskForm() {
   const [restricted, setRestricted] = useState("");
   const [shorting, setShorting] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  // Edits not saved yet. The server re-sends the saved limits every few seconds; while the trader is
+  // typing, that must not put the old numbers back.
+  const [dirty, setDirty] = useState(false);
+  const saved = riskConfigured && risk ? JSON.stringify(risk) : "";
 
   useEffect(() => {
-    if (riskConfigured && risk) {
-      setForm(Object.fromEntries(FIELDS.map(([k]) => [k, String(risk[k])])));
-      setRestricted(risk.restrictedSymbols.join(", "));
-      setShorting(risk.allowShorting);
-    }
-  }, [riskConfigured, risk]);
+    if (!saved || dirty) return;
+    const r = JSON.parse(saved) as RiskSettings;
+    setForm(Object.fromEntries(FIELDS.map(([k]) => [k, String(r[k])])));
+    setRestricted(r.restrictedSymbols.join(", "));
+    setShorting(r.allowShorting);
+  }, [saved, dirty]);
+
+  const edit = (k: string, v: string) => { setDirty(true); setForm((f) => ({ ...f, [k]: v.replace(/[^\d.]/g, "") })); };
+  const invalid = FIELDS.find(([k]) => !/^\d*\.?\d+$|^\d+\.?$/.test(form[k] ?? ""));
 
   const save = async () => {
+    if (invalid) { setMsg({ ok: false, text: `Enter a number for ${invalid[1].toLowerCase()}.` }); return; }
     const body: RiskSettings = {
       ...(Object.fromEntries(FIELDS.map(([k]) => [k, Number(form[k])])) as unknown as RiskSettings),
       restrictedSymbols: restricted.split(",").map((s) => s.trim()).filter(Boolean), allowShorting: shorting,
     };
-    try { await api("/api/risk", body); set({ riskConfigured: true, risk: body }); setMsg({ ok: true, text: "Risk limits saved." }); }
+    try { await api("/api/risk", body); set({ riskConfigured: true, risk: body }); setDirty(false); setMsg({ ok: true, text: "Risk limits saved." }); }
     catch (e) { setMsg({ ok: false, text: (e as Error).message }); }
   };
 
@@ -63,16 +71,16 @@ export function RiskForm() {
       <Box sx={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 13rem), 1fr))", gap: 2, pt: 0.5 }}>
         {FIELDS.map(([k, label, unit]) => (
           <TextField
-            key={k} label={label} type="number" value={form[k] ?? ""} onChange={(e) => setForm({ ...form, [k]: e.target.value })}
-            slotProps={{ htmlInput: { min: 0, step: "any" }, input: { endAdornment: <InputAdornment position="end"><Typography variant="caption" color="text.secondary">{unit}</Typography></InputAdornment> } }}
+            key={k} label={label} value={form[k] ?? ""} onChange={(e) => edit(k, e.target.value)}
+            slotProps={{ htmlInput: { inputMode: "decimal", autoComplete: "off" }, input: { endAdornment: <InputAdornment position="end"><Typography variant="caption" color="text.secondary">{unit}</Typography></InputAdornment> } }}
           />
         ))}
       </Box>
-      <TextField label="Restricted symbols" value={restricted} onChange={(e) => setRestricted(e.target.value)} placeholder="e.g. ADANIENT, YESBANK" />
-      <FormControlLabel control={<Checkbox size="small" checked={shorting} onChange={(e) => setShorting(e.target.checked)} />} label="Allow selling what I don't hold (shorting / option writing)" />
+      <TextField label="Restricted symbols" value={restricted} onChange={(e) => { setDirty(true); setRestricted(e.target.value); }} placeholder="e.g. ADANIENT, YESBANK" />
+      <FormControlLabel control={<Checkbox size="small" checked={shorting} onChange={(e) => { setDirty(true); setShorting(e.target.checked); }} />} label="Allow selling what I don't hold (shorting / option writing)" />
       <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap" }}>
         <Button variant="contained" onClick={() => void save()} disabled={FIELDS.some(([k]) => form[k] === undefined || form[k] === "")}>Save limits</Button>
-        {useDemoLimits && <Button variant="tonal" onClick={() => { useDemoLimits(); setMsg({ ok: true, text: "Demo limits applied (paper only)." }); }}>Use demo limits</Button>}
+        {useDemoLimits && <Button variant="tonal" onClick={() => { useDemoLimits(); setDirty(false); setMsg({ ok: true, text: "Demo limits applied (paper only)." }); }}>Use demo limits</Button>}
       </Box>
       {msg && <Alert severity={msg.ok ? "success" : "error"} variant="outlined">{msg.text}</Alert>}
     </Box>

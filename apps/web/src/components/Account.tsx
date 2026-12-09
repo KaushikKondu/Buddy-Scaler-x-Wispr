@@ -115,7 +115,6 @@ export function BrokersPanel() {
   const load = () => void api<{ catalog: BrokerInfo[]; connections: Connection[] }>("/api/account/brokers").then(setData).catch((e: Error) => setMsg({ ok: false, text: e.message }));
   useEffect(load, []);
   if (!data) return <Typography color="text.secondary">Loading…</Typography>;
-  const redirect = `${location.origin}/api/kite/callback`;
   return (
     <Box sx={{ display: "flex", flexDirection: "column", gap: 2 }}>
       {data.catalog.map((b) => {
@@ -144,10 +143,6 @@ export function BrokersPanel() {
                 : <Button variant="outlined" onClick={openKiteLogin}>Log in to Zerodha</Button>)}
               {conn && <Button color="error" onClick={() => void api(`/api/account/brokers/${conn.id}/delete`, {}).then(() => { setMsg({ ok: true, text: "Disconnected and removed from your account." }); load(); }).catch((e: Error) => setMsg({ ok: false, text: e.message }))}>Remove</Button>}
             </Box>
-            {b.id === "kite" && <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}>
-              <Typography variant="body2" color="text.secondary">Redirect URL for your Kite Connect app</Typography>
-              <EntityText value={redirect} copy />
-            </Box>}
           </Box>
         );
       })}

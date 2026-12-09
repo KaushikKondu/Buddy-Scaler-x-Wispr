@@ -5,9 +5,9 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { WebSocket } from "ws";
-import { BUDDY_VERSION, type ClientMessage, type HealthStatus, type Margins, type Order, type Position, type RiskSettings, type ServerMessage, type TradingPrefs } from "@buddy/shared";
+import { BUDDY_VERSION, type ClientMessage, type HealthStatus, type Instrument, type Margins, type Order, type Position, type RiskSettings, type ServerMessage, type TradingPrefs } from "@buddy/shared";
 import { InstrumentResolver } from "@buddy/nlu";
-import { BrokerError, OrderRateLimiter, PaperBroker, rateLimited, type Broker } from "@buddy/broker";
+import { BrokerError, indianMarketOpen, OrderRateLimiter, PaperBroker, rateLimited, type Broker } from "@buddy/broker";
 import { loadConfig, type Config } from "./config.js";
 import { SecretStore } from "./secrets.js";
 import { DemoMarket } from "./market/demo.js";
@@ -93,6 +93,21 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   const demo = new DemoMarket(opts.clock, 42, opts.tickMs ?? 1000);
   let market: MarketData = demo;
   let resolver = new InstrumentResolver(market.instruments());
+  /** Real Kite prices while a Zerodha session is open; `market` is whichever of the two is in use. */
+  let kiteMarket: MarketData | null = null;
+  /**
+   * Paper trading uses real Kite prices only while NSE is open. When it's closed (nights, weekends) paper switches
+   * to the simulated demo market, so practice works any time. Live always uses Kite (orders then wait for the open).
+   * Returns true when the market in use changed.
+   */
+  function pickMarket(): boolean {
+    const nseOpen = indianMarketOpen({ exchange: "NSE" } as Instrument, opts.clock?.() ?? new Date());
+    const want = kiteMarket && (mode === "LIVE" || nseOpen) ? kiteMarket : demo;
+    if (want === market) return false;
+    market = want;
+    resolver = new InstrumentResolver(want.instruments());
+    return true; // callers bump `gen` (declared further down; this also runs at start-up, before it exists)
+  }
   let kiteBroker: Broker | undefined;
   let kiteState: HealthStatus["kite"] = kiteKey() ? "login required" : "not configured";
   const paper = new PaperBroker((s) => market.ltp(s), (s) => resolver.get(s));
@@ -157,15 +172,15 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     const profile = await kc.getProfile();
     const km = opts.createKiteMarket ? opts.createKiteMarket(kc, key, accessToken) : new KiteMarket(kc, key, accessToken);
     await km.load();
-    market.stop?.();
-    market = km;
-    resolver = new InstrumentResolver(km.instruments());
+    kiteMarket?.stop();
+    kiteMarket = km;
     kiteBroker = watchSession(rateLimited(new KiteBroker(kc, (s) => resolver.get(s)), kiteOrderLimiter));
-    km.onTick((s, p) => paper.onTick(s, p));
+    km.onTick((s, p) => { if (market === km) paper.onTick(s, p); });
     km.orderUpdate = () => { gen++; void refresh().catch(() => undefined); };
     kiteConn = kc;
     kiteAccount = { userId: profile.user_id, userName: profile.user_name };
     kiteState = "connected";
+    pickMarket();
     // Kite tokens die at 06:00 IST: end the session then rather than letting orders fail.
     clearTimeout(kiteExpiryTimer);
     kiteExpiryTimer = setTimeout(() => void endKiteSession("it expired at 6:00 AM"), Math.max(0, Math.min(expiresAt - Date.now(), 2 ** 31 - 1)));
@@ -174,10 +189,11 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
 
   /** Back to demo prices and paper trading, e.g. after logging out or switching account. */
   function disconnectKite() {
-    if (market !== demo) { market.stop?.(); market = demo; resolver = new InstrumentResolver(demo.instruments()); }
+    kiteMarket?.stop(); kiteMarket = null;
     kiteBroker = undefined;
     kiteConn = null; kiteAccount = null; clearTimeout(kiteExpiryTimer);
     mode = "PAPER";
+    pickMarket();
     kiteState = kiteKey() ? "login required" : "not configured";
   }
   /** Reuse today's Kite session if one is stored and not expired. */
@@ -405,6 +421,8 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   const tickMs = opts.tickMs && opts.tickMs > 0 ? Math.max(opts.tickMs, 1000) : 2000;
   let lastRefresh = 0;
   const tickTimer = setInterval(() => {
+    // At the open or close, paper trading moves between real Kite prices and the demo market.
+    if (pickMarket()) { gen++; void refresh().catch(() => undefined); void health().then((h) => send({ type: "health", health: h })); }
     const ticks: Record<string, number> = {};
     for (const p of snap?.positions ?? []) { const v = market.ltp(p.tradingsymbol); if (v !== undefined) ticks[p.tradingsymbol] = v; }
     if (Object.keys(ticks).length) send({ type: "ticks", ticks });
@@ -415,7 +433,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   const ipTimer = setInterval(() => { if (mode === "LIVE") void ipGuard.check(true); }, 30_000);
   const healthTimer = setInterval(async () => { whisperOk = await whisper.healthy(); send({ type: "health", health: await health() }); }, 10000);
   if (opts.whisperHealth === undefined) void whisper.healthy().then((ok) => { whisperOk = ok; });
-  app.addHook("onClose", async () => { clearTimeout(kiteExpiryTimer); clearInterval(tickTimer); clearInterval(healthTimer); clearInterval(ipTimer); clearInterval(auditTimer); clearTimeout(paperTimer); clearTimeout(resumeTimer); closed = true; await account.flushAudit(); market.stop(); demo.stop(); });
+  app.addHook("onClose", async () => { clearTimeout(kiteExpiryTimer); clearInterval(tickTimer); clearInterval(healthTimer); clearInterval(ipTimer); clearInterval(auditTimer); clearTimeout(paperTimer); clearTimeout(resumeTimer); closed = true; await account.flushAudit(); kiteMarket?.stop(); demo.stop(); });
 
   // ---- routes ----
   // Only Buddy's own window may drive it: browsers let any website call localhost and open websockets to it,
@@ -541,7 +559,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   app.post<{ Body: { on?: boolean } }>("/api/killswitch", async (req) => { killSwitch = !!req.body?.on; saveSettings(); audit("kill_switch", { on: killSwitch }); send({ type: "health", health: await health() }); return { killSwitch }; });
 
   app.post<{ Body: { mode?: string; confirm?: string } }>("/api/mode", async (req, reply) => {
-    if (req.body?.mode === "PAPER") { mode = "PAPER"; gen++; await refresh(); send({ type: "health", health: await health() }); return { mode }; }
+    if (req.body?.mode === "PAPER") { mode = "PAPER"; pickMarket(); gen++; await refresh(); send({ type: "health", health: await health() }); return { mode }; }
     if (req.body?.mode !== "LIVE") return reply.code(400).send({ error: "mode must be PAPER or LIVE" });
     if (req.body.confirm !== "GO LIVE") return reply.code(400).send({ error: "Type GO LIVE to confirm." });
     if (!cfg.ALLOW_LIVE) return reply.code(403).send({ error: "Live trading isn't available in this version of Buddy. Use the Buddy desktop app to trade live." });
@@ -552,6 +570,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     if (ip.status === "mismatch") return reply.code(403).send({ error: `Your public IP${ip.ip ? ` ${ip.ip}` : ""} doesn't match your static IP. Fix it in Settings → Connections, or remove it.` });
     if (ip.status === "unknown") return reply.code(403).send({ error: "Couldn't check your public IP against your static IP. Check your internet connection and try again." });
     mode = "LIVE";
+    pickMarket();
     audit("mode", { mode });
     gen++;
     await refresh();

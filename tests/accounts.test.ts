@@ -157,7 +157,7 @@ describe("sign up, verify, log in", () => {
       expect(r.body).not.toMatch(/alert|<script/);
     }
   });
-  it("logs in with username or email; a wrong password gets one generic message", async () => {
+  it("logs in with username or email; failures say whether the account or the password is wrong", async () => {
     await signUp("karthik");
     await verify();
     for (const login of ["karthik", "KARTHIK", "karthik@example.com"]) {
@@ -170,9 +170,14 @@ describe("sign up, verify, log in", () => {
     }
     const bad = await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login: "karthik", password: "nope nope nope" } });
     expect(bad.statusCode).toBe(401);
-    expect(json(bad).message).toBe("Wrong username, email or password.");
+    expect(json(bad)).toMatchObject({ error: "wrong_password", message: "Incorrect password." });
+    const badByEmail = await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login: "karthik@example.com", password: "nope nope nope" } });
+    expect(json(badByEmail)).toMatchObject({ error: "wrong_password", message: "Incorrect password." });
     const nobody = await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login: "ghost@example.com", password: "nope nope nope" } });
-    expect(json(nobody).message).toBe("Wrong username, email or password.");
+    expect(nobody.statusCode).toBe(401);
+    expect(json(nobody)).toMatchObject({ error: "no_account", message: "No account uses that email. Check it, or sign up." });
+    const nobodyByName = await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login: "ghost", password: "nope nope nope" } });
+    expect(json(nobodyByName)).toMatchObject({ error: "no_account", message: "No account has that username. Check it, or sign up." });
   });
   it("log out ends the session", async () => {
     const token = await verifiedUser("karthik");

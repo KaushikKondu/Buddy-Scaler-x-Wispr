@@ -52,7 +52,7 @@ export function evaluateRisk(input: RiskInput): RiskDecision {
   const reducing = existing !== undefined && (existing.quantity > 0) !== (order.side === "BUY") && order.quantity <= Math.abs(existing.quantity);
 
   if (input.killSwitch && !reducing) blocks.push("Trading is stopped by the kill switch. You can still square off.");
-  if (!input.marketOpen) blocks.push("The market is closed for this segment.");
+  if (!input.marketOpen) blocks.push("The market is closed right now. Try again when it opens.");
   if (!settings && !reducing) blocks.push("Risk limits are not set yet. Open Risk settings first.");
 
   // Closing a position is never held back by limits meant for opening risk (size, daily loss, open positions).

@@ -204,3 +204,47 @@ describe("Kite session health (fake Zerodha)", () => {
     expect((await health(a)).kite).toBe("login required");
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------------
+// Paper trading with Zerodha connected: real Kite prices while NSE is open, the demo market when it's closed.
+// ---------------------------------------------------------------------------------------------------------------
+import { DEMO_RISK } from "../apps/server/src/app.js";
+
+describe("paper trading outside market hours (fake Zerodha)", () => {
+  let dir: string;
+  let a: Awaited<ReturnType<typeof buildApp>>;
+  let now: Date;
+  beforeEach(async () => {
+    dir = mkdtempSync(join(tmpdir(), "buddy-paper-hours-"));
+    now = new Date("2026-12-09T21:00:00Z"); // Thursday 02:30 IST: NSE closed
+    const z: FakeZerodha = { revoked: [], profileCalls: 0, tokenValid: () => true };
+    const { createKite } = fakeZerodha(z);
+    // A stand-in for Kite's feed that says it is Kite, and (like the real one) is closed at night.
+    const createKiteMarket = (() => Object.assign(new DemoMarket(undefined, 7, 0), {
+      source: "kite", load: async () => {}, onTick: () => {}, orderUpdate: undefined,
+      isOpen: () => now.getUTCHours() >= 4 && now.getUTCHours() < 10,
+    })) as unknown as NonNullable<Parameters<typeof buildApp>[0]>["createKiteMarket"];
+    a = await buildApp({ config: loadConfig({ BUDDY_DATA_DIR: dir, KITE_API_KEY: "key123", KITE_API_SECRET: "sec456" } as NodeJS.ProcessEnv),
+      tickMs: 0, whisperHealth: false, clock: () => now, createKite, createKiteMarket });
+    await a.app.inject({ method: "POST", url: "/api/risk", payload: DEMO_RISK });
+    const r = await a.app.inject({ url: "/api/kite/login" });
+    const state = new URLSearchParams(new URL(r.headers.location as string).searchParams.get("redirect_params") ?? "").get("state") ?? "";
+    await a.app.inject({ url: `/api/kite/callback?${new URLSearchParams({ request_token: "rt", status: "success", state })}` });
+  });
+  afterEach(async () => { await a.app.close(); rmSync(dir, { recursive: true, force: true }); });
+  const health = async () => (await a.app.inject({ url: "/api/health" })).json();
+  const say = async (text: string) => ((await a.app.inject({ method: "POST", url: "/api/command", payload: { text } })).json().replies as string[]).join(" ");
+
+  it("uses the demo market while NSE is closed, so a paper order still fills", async () => {
+    expect(await health()).toMatchObject({ kite: "connected", mode: "PAPER", market: "demo" });
+    expect(await say("buy 1 lot nifty 24000 ce market")).toMatch(/Bought 75 NIFTY 24000 CE/);
+    expect(a.broker().name).toBe("PAPER");
+  });
+
+  it("switches paper back to real Kite prices once NSE is open", async () => {
+    now = new Date("2026-12-10T04:30:00Z"); // Thursday 10:00 IST
+    await a.app.inject({ method: "POST", url: "/api/mode", payload: { mode: "PAPER" } });
+    expect(await health()).toMatchObject({ kite: "connected", mode: "PAPER", market: "kite" });
+    expect(a.broker().name).toBe("PAPER");
+  });
+});
