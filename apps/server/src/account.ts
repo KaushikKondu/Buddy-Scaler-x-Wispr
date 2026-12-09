@@ -24,6 +24,8 @@ export class AccountError extends Error {
 }
 
 const SESSION_ENDED = "Your login has ended. Log in again to continue.";
+/** The service answered but lacks this app's routes: it runs an older version and needs redeploying. */
+const OUTDATED = "Buddy's account server is running an older version than this app, so it can't log you in yet. It needs to be updated.";
 /** Longest wait for the account server: enough for the free plan to wake (~30 s, sometimes more), never forever. */
 const TIMEOUT_MS = 60_000;
 
@@ -68,6 +70,7 @@ export class AccountLink {
     }
     const text = await res.text();
     const data = text ? (() => { try { return JSON.parse(text); } catch { return { message: text }; } })() : {};
+    if (res.status === 404) throw new AccountError(404, OUTDATED);
     if (!res.ok) {
       // Session ended, or (older accounts) a session whose email was never verified: back to the login screen.
       const ended = res.status === 401 || (res.status === 403 && (data as { error?: string }).error === "verify_email");
@@ -128,15 +131,19 @@ export class AccountLink {
   }
 
   /**
-   * Confirms the saved session with the service. A 401 means it ended (signed out, with the reason). Anything else
-   * (offline, service asleep) keeps the token and marks the account `reconnecting`, so the caller retries.
+   * Confirms the saved session with the service. A 401 means it ended (signed out, with the reason). Unreachable
+   * (offline, service asleep, 5xx) keeps the token and marks the account `reconnecting`, so the caller retries; any
+   * other answer (an outdated server's 404) keeps the token but stops, with the reason.
    */
   async resume(): Promise<AccountState> {
     if (!this.enabled || !this.tokens.get()) { this.reconnecting = false; return this.state(); }
     try { await this.bootstrap(); } catch (e) {
       const status = (e as AccountError).status;
       if (status === 401 || status === 403) { if (this.tokens.get()) this.forget(this.user ? SESSION_ENDED : undefined); this.reconnecting = false; }
-      else this.reconnecting = true;
+      // Only "can't reach it" (asleep, offline, 5xx) is worth retrying. Any other answer won't change by waiting:
+      // stop, keep the token (it works again once the server is fixed) and say why.
+      else if (status >= 500) this.reconnecting = true;
+      else { this.reconnecting = false; this.ended = (e as Error).message; }
     }
     return this.state();
   }

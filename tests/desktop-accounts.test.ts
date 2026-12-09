@@ -226,6 +226,21 @@ describe("saved login when the account service is asleep", () => {
   });
 });
 
+describe("saved login when the account server is an older version", () => {
+  it("says the server needs updating instead of 'waking up', and keeps the token", async () => {
+    const { AccountLink } = await import("../apps/server/src/account.js");
+    let token: string | undefined = "saved";
+    const store = { get: () => token, set: (t: string | undefined) => { token = t; } };
+    const old = (async () => new Response(JSON.stringify({ message: "Route GET:/api/me/bootstrap not found" }), { status: 404 })) as typeof fetch;
+    const state = await new AccountLink("https://acc.example", store, old).resume();
+    expect(state).toMatchObject({ status: "signed_out" });
+    expect(state).not.toHaveProperty("reconnecting");
+    expect((state as { ended?: string }).ended).toMatch(/older version/);
+    expect(token).toBe("saved");
+    await expect(new AccountLink("https://acc.example", store, old).logIn("a", "b")).rejects.toThrow(/older version/);
+  });
+});
+
 describe("opening Buddy with a saved login (the account service sleeps on the free plan)", () => {
   it("opens at once from this Mac's copy, paper only, and unlocks live trading when the service confirms", async () => {
     const acc = await switchable();
