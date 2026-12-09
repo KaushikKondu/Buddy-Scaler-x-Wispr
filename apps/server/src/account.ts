@@ -24,6 +24,8 @@ export class AccountError extends Error {
 }
 
 const SESSION_ENDED = "Your login has ended. Log in again to continue.";
+/** Longest wait for the account server: enough for the free plan to wake (~30 s, sometimes more), never forever. */
+const TIMEOUT_MS = 60_000;
 
 export class AccountLink {
   private user: AccountUser | null = null;
@@ -59,8 +61,9 @@ export class AccountLink {
     if (init.auth !== false && token) headers.authorization = `Bearer ${token}`;
     let res: Response;
     try {
-      res = await this.fetchImpl(new URL(path, this.baseUrl), { method: init.method ?? (init.body === undefined ? "GET" : "POST"), headers, body: init.body === undefined ? undefined : JSON.stringify(init.body) });
-    } catch {
+      res = await this.fetchImpl(new URL(path, this.baseUrl), { method: init.method ?? (init.body === undefined ? "GET" : "POST"), headers, body: init.body === undefined ? undefined : JSON.stringify(init.body), signal: AbortSignal.timeout(TIMEOUT_MS) });
+    } catch (e) {
+      if ((e as Error).name === "TimeoutError") throw new AccountError(504, "Buddy's account server didn't answer in time. Try again in a moment.");
       throw new AccountError(503, "Can't reach Buddy's account server. Check your internet connection.");
     }
     const text = await res.text();
@@ -193,9 +196,17 @@ export class AccountLink {
   }
   googleUrl() { return this.baseUrl ? new URL("/desktop/google", this.baseUrl).toString() : null; }
 
-  async logOut() {
-    try { await this.call("/api/auth/sign-out", { body: {} }); } catch { /* the session may already be gone */ }
+  /**
+   * Logs out on this Mac at once (token, user and local copy gone), then ends the session on the server in the
+   * background. Waiting for the server first made logout hang while the free plan woke up.
+   */
+  logOut() {
+    const token = this.tokens.get();
     this.forget();
+    if (!token || !this.baseUrl) return;
+    void this.fetchImpl(new URL("/api/auth/sign-out", this.baseUrl), {
+      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: "{}", signal: AbortSignal.timeout(TIMEOUT_MS),
+    }).then((r) => r.body?.cancel()).catch(() => undefined); // best effort: an unrevoked session still expires on its own
   }
 
   /** A new verification code, before login (the user has no session yet). */

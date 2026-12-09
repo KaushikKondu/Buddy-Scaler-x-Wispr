@@ -41,8 +41,9 @@ async function device(opts: { dir?: string; url?: string; live?: boolean } = {})
 /** The accounts service behind a switch: `down` drops every connection, like the free plan asleep or no internet. */
 const proxies: Server[] = [];
 async function switchable() {
-  const state = { up: true };
+  const state: { up: boolean; hang?: boolean } = { up: true };
   const srv = createServer(async (req, res) => {
+    if (state.hang) return; // waking up: the connection is accepted but nothing answers for a long time
     if (!state.up) { req.socket.destroy(); return; }
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
@@ -301,4 +302,23 @@ describe("opening Buddy with a saved login (the account service sleeps on the fr
     expect((await post(s, "/api/account/password", { current: "correct horse battery", next: "a brand new password" })).status).toBe(200);
     expect((await post(s, "/api/account/refresh")).body.status).toBe("signed_in");
   });
+});
+
+describe("logging out", () => {
+  it("is immediate even while the account server is asleep, and the saved login is gone", async () => {
+    const acc = await switchable();
+    const dir = tmp();
+    const s = await device({ dir, url: acc.url });
+    await signedUpVerified(s);
+    acc.state.hang = true; // Render's free plan, waking up
+    const t0 = Date.now();
+    const out = await post(s, "/api/account/logout");
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(out.body.status).toBe("signed_out");
+    expect((await post(s, "/api/command", { text: "what is my pnl" })).status).toBe(401);
+    await s.app.close(); servers.splice(servers.indexOf(s), 1);
+    acc.state.hang = false;
+    const again = await device({ dir, url: acc.url });
+    expect((await get(again, "/api/account")).status).toBe("signed_out"); // no saved login or copy left behind
+  }, 15_000);
 });

@@ -464,7 +464,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   // Sign-up only creates the account and sends the email: the user stays on the login screen until verified.
   app.post("/api/account/signup", accountRoute((b) => account.signUp(b.username ?? "", b.email ?? "", b.password ?? ""), false));
   app.post("/api/account/login", accountRoute((b) => account.logIn(b.login ?? "", b.password ?? "")));
-  app.post("/api/account/logout", accountRoute(() => account.logOut()));
+  app.post("/api/account/logout", accountRoute(async () => account.logOut()));
   app.post("/api/account/refresh", accountRoute(async () => { await account.refreshUser(); }));
   app.post("/api/account/verify", accountRoute((b) => account.verifyEmail(b.email ?? "", b.code ?? "")));
   app.post("/api/account/resend", accountRoute(async (b) => { await account.resendVerification(b.email ?? ""); return { ok: true }; }, false));
