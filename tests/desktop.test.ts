@@ -66,6 +66,13 @@ describe("Zerodha login hand-back", () => {
   it("finishes the login whatever Redirect URL the Kite app has", () => {
     expect(kiteHandBack("https://www.google.com/?action=login&type=login&status=success&request_token=abcDEF123456", O))
       .toBe(`${O}/api/kite/callback?request_token=abcDEF123456&status=success`);
+    // The one-time state Buddy sent with the login comes back with it (login-CSRF check in the engine).
+    const st = "0123456789abcdef0123456789abcdef";
+    expect(kiteHandBack(`https://www.google.com/?status=success&request_token=abcDEF123456&state=${st}`, O))
+      .toBe(`${O}/api/kite/callback?request_token=abcDEF123456&status=success&state=${st}`);
+    // A missing status is passed on as missing, never turned into "success"; a malformed state is dropped.
+    expect(kiteHandBack("https://www.google.com/?request_token=abcDEF123456&state=<x>", O))
+      .toBe(`${O}/api/kite/callback?request_token=abcDEF123456&status=`);
     expect(kiteHandBack("http://localhost:3000/api/kite/callback?request_token=abcDEF123456&status=success", O)).toContain(`${O}/api/kite/callback`);
   });
   it("leaves everything else alone", () => {

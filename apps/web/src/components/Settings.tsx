@@ -94,7 +94,10 @@ function BrokerTab() {
             <TextField label="Kite API secret" type="password" value={keys.kiteApiSecret} onChange={(e) => setKeys({ ...keys, kiteApiSecret: e.target.value })} autoComplete="off" />
             <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap" }}>
               <Button variant="contained" onClick={() => void saveKeys()}>Save keys</Button>
-              <Button variant="outlined" onClick={openKiteLogin} disabled={health?.kite === "not configured"}>Log in to Zerodha</Button>
+              {health?.kite === "connected"
+                ? <Button variant="outlined" onClick={() => void api("/api/kite/logout", {}).then(() => setMsg({ ok: true, text: "Logged out of Zerodha. Today's session was revoked." })).catch((e: Error) => setMsg({ ok: false, text: e.message }))}>Log out of Zerodha</Button>
+                : <Button variant="outlined" onClick={openKiteLogin} disabled={health?.kite === "not configured"}>Log in to Zerodha</Button>}
+              {health?.kiteAccount && <EntityText value={health.kiteAccount.userId} />}
             </Box>
             {msg && <Alert severity={msg.ok ? "success" : "error"} variant="outlined">{msg.text}</Alert>}
           </>}

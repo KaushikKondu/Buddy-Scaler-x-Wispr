@@ -24,15 +24,15 @@ afterEach(async () => { await ctx.app.close(); rmSync(dir, { recursive: true, fo
 
 const json = (r: { body: string }) => (r.body ? JSON.parse(r.body) : null);
 const auth = (token: string) => ({ authorization: `Bearer ${token}` });
-const lastEmailUrl = () => ctx.mailer.outbox.at(-1)!.text.match(/https?:\/\/\S+/)![0];
+/** The 6-digit code in the latest email. */
+const lastCode = () => ctx.mailer.outbox.at(-1)!.text.match(/\b(\d{6})\b/)![1]!;
 
 async function signUp(username: string, email = `${username}@example.com`, password = "correct horse battery") {
   const r = await ctx.app.inject({ method: "POST", url: "/api/auth/sign-up/email", payload: { email, password, name: username, username } });
   return { status: r.statusCode, body: json(r), token: (r.headers["set-auth-token"] as string) ?? json(r)?.token };
 }
-async function verify() {
-  const u = new URL(lastEmailUrl());
-  return ctx.app.inject({ method: "GET", url: u.pathname + u.search });
+async function verify(email = ctx.mailer.outbox.at(-1)!.to, code = lastCode()) {
+  return ctx.app.inject({ method: "POST", url: "/api/verify-email", payload: { email, code } });
 }
 async function verifiedUser(username: string) {
   const s = await signUp(username);
@@ -88,9 +88,10 @@ describe("sign up, verify, log in", () => {
     const s = await signUp("karthik");
     expect(s.status).toBe(200);
     expect(s.token).toBeFalsy();
-    expect(ctx.mailer.outbox.at(-1)).toMatchObject({ to: "karthik@example.com", subject: /Verify your email/ });
+    expect(ctx.mailer.outbox.at(-1)).toMatchObject({ to: "karthik@example.com", subject: /^\d{6} is your Buddy code$/ });
+    expect(ctx.mailer.outbox.at(-1)!.text).not.toMatch(/https?:\/\//); // a code, never a link
   });
-  it("a login before verifying says so (with the address), and can resend the link", async () => {
+  it("a login before verifying says so (with the address), and can resend the code", async () => {
     await signUp("karthik");
     for (const login of ["karthik", "karthik@example.com"]) {
       const r = await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login, password: "correct horse battery" } });
@@ -125,14 +126,36 @@ describe("sign up, verify, log in", () => {
     await signUp("second", "same@example.com");
     expect((await ctx.db.query.user.findMany()).filter((u) => u.email === "same@example.com")).toHaveLength(1);
   });
-  it("the email link verifies the address and lands on the 'Email verified' page", async () => {
+  it("the emailed code verifies the address and signs in at once, with the user's data", async () => {
     await signUp("karthik");
     const r = await verify();
-    expect([200, 302]).toContain(r.statusCode);
-    expect(r.headers.location ?? "").toMatch(/\/verified/);
-    const login = await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login: "karthik", password: "correct horse battery" } });
-    expect(json(await ctx.app.inject({ url: "/api/me", headers: auth(json(login).token) })).emailVerified).toBe(true);
-    expect((await ctx.app.inject({ url: "/verified" })).body).toMatch(/Email verified/);
+    expect(r.statusCode).toBe(200);
+    const body = json(r);
+    expect(body.user).toMatchObject({ email: "karthik@example.com", username: "karthik", emailVerified: true });
+    expect(body.data).toEqual({ settings: { risk: null, prefs: {}, killSwitch: false }, paper: { orders: [], positions: [] }, brokers: [], kite: null });
+    expect(json(await ctx.app.inject({ url: "/api/me", headers: auth(body.token) })).emailVerified).toBe(true);
+  });
+  it("a wrong or reused code is refused with one message, and codes run out after 5 tries", async () => {
+    await signUp("karthik");
+    const code = lastCode();
+    const wrong = code === "000000" ? "111111" : "000000";
+    const bad = await verify("karthik@example.com", wrong);
+    expect(bad.statusCode).toBe(400);
+    expect(json(bad).error).toBe("invalid_code");
+    expect((await verify("karthik@example.com", "12ab56")).statusCode).toBe(400);
+    for (let i = 0; i < 5; i++) await verify("karthik@example.com", wrong);
+    expect((await verify("karthik@example.com", code)).statusCode).toBe(400); // used up: ask for a new one
+    await ctx.app.inject({ method: "POST", url: "/api/resend-verification", payload: { email: "karthik@example.com" } });
+    expect((await verify()).statusCode).toBe(200);
+    expect((await verify("karthik@example.com", lastCode())).statusCode).toBe(400); // single use
+  });
+  it("links from older emails land on a static page that shows nothing from the URL", async () => {
+    for (const url of ["/verified?error=x", "/reset-password?token=%3C%2Fscript%3E%3Cscript%3Ealert(1)%3C%2Fscript%3E"]) {
+      const r = await ctx.app.inject({ url });
+      expect(r.statusCode).toBe(200);
+      expect(r.body).toMatch(/Buddy uses codes now/);
+      expect(r.body).not.toMatch(/alert|<script/);
+    }
   });
   it("logs in with username or email; a wrong password gets one generic message", async () => {
     await signUp("karthik");
@@ -141,6 +164,9 @@ describe("sign up, verify, log in", () => {
       const r = await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login, password: "correct horse battery" } });
       expect(r.statusCode).toBe(200);
       expect(json(r).token).toBeTruthy();
+      // one round trip: the login answer carries the user and their data
+      expect(json(r).user).toMatchObject({ username: "karthik", emailVerified: true });
+      expect(json(r).data.settings).toEqual({ risk: null, prefs: {}, killSwitch: false });
     }
     const bad = await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login: "karthik", password: "nope nope nope" } });
     expect(bad.statusCode).toBe(401);
@@ -161,24 +187,30 @@ describe("sign up, verify, log in", () => {
 });
 
 describe("forgot and reset password", () => {
-  it("emails a 1-hour link; the new password works and old sessions end", async () => {
+  const forgot = (email: string) => ctx.app.inject({ method: "POST", url: "/api/forgot-password", payload: { email } });
+  const reset = (code: string, password = "a brand new password") => ctx.app.inject({ method: "POST", url: "/api/reset-password", payload: { email: "karthik@example.com", code, password } });
+  it("emails a code; the new password works and old sessions end", async () => {
     const old = await verifiedUser("karthik");
-    const r = await ctx.app.inject({ method: "POST", url: "/api/auth/request-password-reset", payload: { email: "karthik@example.com", redirectTo: `${BASE}/reset-password` } });
-    expect(r.statusCode).toBe(200);
-    expect(ctx.mailer.outbox.at(-1)!.subject).toMatch(/Reset your Buddy password/);
-    const link = new URL(lastEmailUrl());
-    const land = await ctx.app.inject({ url: link.pathname + link.search });
-    const token = new URL(land.headers.location as string, BASE).searchParams.get("token")!;
-    expect((await ctx.app.inject({ url: `/reset-password?token=${token}` })).body).toMatch(/Set a new password/);
-    const reset = await ctx.app.inject({ method: "POST", url: "/api/auth/reset-password", payload: { newPassword: "a brand new password", token } });
-    expect(reset.statusCode).toBe(200);
+    expect((await forgot("karthik@example.com")).statusCode).toBe(200);
+    expect(ctx.mailer.outbox.at(-1)!.subject).toMatch(/password reset code/);
+    const code = lastCode();
+    expect((await reset(code === "000000" ? "111111" : "000000")).statusCode).toBe(400);
+    expect((await reset(code, "short")).statusCode).toBe(400);
+    expect((await reset(code)).statusCode).toBe(200);
     expect((await ctx.app.inject({ url: "/api/me", headers: auth(old) })).statusCode).toBe(401);
-    const login = await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login: "karthik", password: "a brand new password" } });
-    expect(login.statusCode).toBe(200);
+    expect((await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login: "karthik", password: "a brand new password" } })).statusCode).toBe(200);
+    expect((await reset(code, "another new password")).statusCode).toBe(400); // single use
   });
   it("doesn't reveal whether an email has an account", async () => {
-    const r = await ctx.app.inject({ method: "POST", url: "/api/auth/request-password-reset", payload: { email: "nobody@example.com", redirectTo: `${BASE}/reset-password` } });
-    expect(r.statusCode).toBe(200);
+    const before = ctx.mailer.outbox.length;
+    expect((await forgot("nobody@example.com")).statusCode).toBe(200);
+    expect(ctx.mailer.outbox.length).toBe(before);
+  });
+  it("there is no link-based reset any more", async () => {
+    await verifiedUser("karthik");
+    const before = ctx.mailer.outbox.length;
+    await ctx.app.inject({ method: "POST", url: "/api/auth/request-password-reset", payload: { email: "karthik@example.com", redirectTo: `${BASE}/reset-password` } });
+    expect(ctx.mailer.outbox.length).toBe(before);
   });
 });
 
@@ -256,6 +288,19 @@ describe("broker connections (generic, Kite first)", () => {
     await ctx.app.inject({ method: "PUT", url: "/api/me/brokers/kite", headers: auth(t), payload: { apiKey: "newkey123456" } });
     expect(json(await ctx.app.inject({ url: `/api/me/brokers/${saved.id}/credentials`, headers: auth(t) })).apiSecret).toBe("TOP-SECRET-VALUE");
   });
+  it("a login and the start-up bootstrap carry the Kite login in one answer, and record that it was read", async () => {
+    const t = await verifiedUser("karthik");
+    await ctx.app.inject({ method: "PUT", url: "/api/me/brokers/kite", headers: auth(t), payload: { apiKey: "abcd1234wxyz", apiSecret: "TOP-SECRET-VALUE" } });
+    const login = json(await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login: "karthik", password: "correct horse battery" } }));
+    expect(login.data.kite).toMatchObject({ apiKey: "abcd1234wxyz", apiSecret: "TOP-SECRET-VALUE" });
+    expect(login.data.brokers[0]).toMatchObject({ broker: "kite", apiKey: "abcd…wxyz", hasSecret: true });
+    const boot = await ctx.app.inject({ url: "/api/me/bootstrap", headers: auth(t) });
+    expect(boot.headers["cache-control"]).toBe("no-store");
+    expect(json(boot)).toMatchObject({ user: { username: "karthik" }, data: { kite: { apiKey: "abcd1234wxyz" } } });
+    expect((await ctx.app.inject({ url: "/api/me/bootstrap" })).statusCode).toBe(401);
+    const audit = json(await ctx.app.inject({ url: "/api/me/audit", headers: auth(t) })) as Array<{ event: string }>;
+    expect(audit.filter((e) => e.event === "broker_credentials_read").length).toBeGreaterThanOrEqual(2);
+  });
   it("records the daily Kite session state reported by the app", async () => {
     const t = await verifiedUser("karthik");
     const saved = json(await ctx.app.inject({ method: "PUT", url: "/api/me/brokers/kite", headers: auth(t), payload: { apiKey: "abcd1234wxyz", apiSecret: "s3cret-value" } }));
@@ -303,7 +348,7 @@ describe("database URL", () => {
 
 describe("email via Brevo", () => {
   it("posts to Brevo's API with the verified sender, and logs (doesn't throw) on failure", async () => {
-    const { createMailer, parseSender, verifyEmail } = await import("../apps/accounts/src/mailer.js");
+    const { createMailer, parseSender, verifyCode } = await import("../apps/accounts/src/mailer.js");
     expect(parseSender("Buddy <me@gmail.com>")).toEqual({ name: "Buddy", email: "me@gmail.com" });
     expect(parseSender("me@gmail.com")).toEqual({ name: "Buddy", email: "me@gmail.com" });
     const calls: Array<{ url: string; init: RequestInit }> = [];
@@ -313,13 +358,14 @@ describe("email via Brevo", () => {
     const cfg = { BREVO_API_KEY: "xkeysib-test", EMAIL_FROM: "Buddy <me@gmail.com>" } as Parameters<typeof createMailer>[0];
     const m = createMailer(cfg, (s) => logs.push(s), fake);
     expect(m.mode).toBe("brevo");
-    await m.send(verifyEmail("u@example.com", "https://x/verify"));
+    await m.send(verifyCode("u@example.com", "123456"));
     expect(calls[0]!.url).toBe("https://api.brevo.com/v3/smtp/email");
     expect((calls[0]!.init.headers as Record<string, string>)["api-key"]).toBe("xkeysib-test");
     const body = JSON.parse(String(calls[0]!.init.body));
-    expect(body).toMatchObject({ sender: { name: "Buddy", email: "me@gmail.com" }, to: [{ email: "u@example.com" }], subject: "Verify your email for Buddy" });
+    expect(body).toMatchObject({ sender: { name: "Buddy", email: "me@gmail.com" }, to: [{ email: "u@example.com" }], subject: "123456 is your Buddy code" });
+    expect(body.htmlContent).toContain("123456");
     status = 400;
-    await m.send(verifyEmail("u@example.com", "https://x/verify"));
+    await m.send(verifyCode("u@example.com", "123456"));
     expect(logs.at(-1)).toContain("Brevo answered 400");
     expect(createMailer({} as Parameters<typeof createMailer>[0], () => {}).mode).toBe("log");
   });

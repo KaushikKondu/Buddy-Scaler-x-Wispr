@@ -44,19 +44,28 @@ export function createMailer(cfg: AccountsConfig, log: (msg: string) => void, fe
   };
 }
 
-const wrap = (title: string, body: string, url: string, button: string) =>
-  `<div style="font-family:system-ui,sans-serif;max-width:480px;margin:auto;padding:24px"><h2>${title}</h2><p>${body}</p>` +
-  `<p><a href="${url}" style="display:inline-block;background:#111;color:#fff;padding:10px 16px;border-radius:8px;text-decoration:none">${button}</a></p>` +
-  `<p style="color:#666;font-size:13px">Or open this link: ${url}</p><p style="color:#666;font-size:13px">If you didn't ask for this, ignore this email.</p></div>`;
+// Emails carry a 6-digit code to type into Buddy, never a link: nothing to click, nothing to phish with.
+// Inline styles only (email clients drop <style>); Buddy's colours: black lacquer, ivory print, valve amber.
+const esc = (v: string) => v.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
-export const verifyEmail = (to: string, url: string): Mail => ({
-  to, subject: "Verify your email for Buddy",
-  text: `Confirm your email to start trading with Buddy:\n${url}\n\nThe link works for 24 hours. If you didn't sign up, ignore this email.`,
-  html: wrap("Verify your email", "Confirm your email to start trading with Buddy. The link works for 24 hours.", url, "Verify email"),
+const codeMail = (title: string, lead: string, code: string, foot: string) =>
+  `<div style="background:#060708;padding:40px 16px;font-family:-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;color:#e9e1cc">` +
+  `<div style="max-width:440px;margin:0 auto">` +
+  `<p style="margin:0 0 32px;font-size:15px;font-weight:700;letter-spacing:0.02em"><span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:#ffb000;margin-right:8px"></span>Buddy</p>` +
+  `<h1 style="margin:0 0 12px;font-size:22px;line-height:1.3;font-weight:600;color:#e9e1cc">${esc(title)}</h1>` +
+  `<p style="margin:0 0 28px;font-size:15px;line-height:1.55;color:#8a8578">${esc(lead)}</p>` +
+  `<p style="margin:0 0 28px;padding:18px 0;border-top:1px solid #20242a;border-bottom:1px solid #20242a;font-family:'JetBrains Mono',SFMono-Regular,Menlo,Consolas,monospace;font-size:34px;letter-spacing:0.32em;color:#ffb000">${esc(code)}</p>` +
+  `<p style="margin:0;font-size:13px;line-height:1.55;color:#8a8578">${esc(foot)}</p>` +
+  `</div></div>`;
+
+export const verifyCode = (to: string, code: string): Mail => ({
+  to, subject: `${code} is your Buddy code`,
+  text: `Your Buddy verification code: ${code}\n\nType it into Buddy to finish creating your account. It works for 10 minutes.\nIf you didn't sign up for Buddy, ignore this email.`,
+  html: codeMail("Confirm your email", "Type this code into Buddy to finish creating your account.", code, "The code works for 10 minutes. If you didn't sign up for Buddy, ignore this email."),
 });
 
-export const resetPassword = (to: string, url: string): Mail => ({
-  to, subject: "Reset your Buddy password",
-  text: `Set a new password for Buddy:\n${url}\n\nThe link works for 1 hour. If you didn't ask for this, ignore this email.`,
-  html: wrap("Reset your password", "Set a new password for Buddy. The link works for 1 hour.", url, "Set new password"),
+export const resetCode = (to: string, code: string): Mail => ({
+  to, subject: `${code} is your Buddy password reset code`,
+  text: `Your Buddy password reset code: ${code}\n\nType it into Buddy, then choose a new password. It works for 10 minutes.\nIf you didn't ask to reset your password, ignore this email: your password stays the same.`,
+  html: codeMail("Reset your password", "Type this code into Buddy, then choose a new password.", code, "The code works for 10 minutes. If you didn't ask for this, ignore this email: your password stays the same."),
 });

@@ -12,7 +12,7 @@ import { DashboardContext, type DashboardActions, type SettingsTab } from "./das
 import { PAGES } from "./dashboard/panels";
 import { Grille } from "./ui/backgrounds/Grille";
 import { Tour, tourSeen } from "./tour/Tour";
-import { AuthScreen, PickUsername } from "./components/Account";
+import { AuthScreen, ConnectBrokerStep, PickUsername, useOnboarding } from "./components/auth/AuthScreen";
 
 function initialPage(): string {
   try { const v = localStorage.getItem("buddy.page"); const id = v ? (JSON.parse(v) as string) : null; return PAGES.some((p) => p.id === id) ? id! : "trade"; } catch { return "trade"; }
@@ -26,6 +26,7 @@ export function App() {
   // Reload the user's data whenever a different user signs in (or out).
   const accountKey = account?.status === "signed_in" ? account.user.id : account?.status ?? "";
   const reducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
+  const onboarding = useOnboarding(account?.status === "signed_in" ? account.user.id : undefined);
 
   useEffect(() => {
     connect();
@@ -45,8 +46,9 @@ export function App() {
 
   // Until the server says whether accounts are on, show nothing of the terminal (no flash of the dashboard before login).
   if (!account) return <Box sx={{ minHeight: "100vh", display: "grid", placeItems: "center", color: "text.secondary" }}>Starting Buddy…</Box>;
-  if (account.status === "signed_out") return <AuthScreen reconnecting={!!account.reconnecting} />;
-  if (account?.status === "signed_in" && !account.user.username) return <PickUsername />;
+  if (account.status === "signed_out") return <AuthScreen reconnecting={!!account.reconnecting} ended={account.ended} />;
+  if (account.status === "signed_in" && !account.user.username) return <PickUsername userId={account.user.id} />;
+  if (account.status === "signed_in" && onboarding) return <ConnectBrokerStep />;
 
   return (
     <DashboardContext.Provider value={actions}>
