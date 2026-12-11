@@ -15,6 +15,7 @@ import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
 import CloseIcon from "@mui/icons-material/Close";
 import { englishVoices, micOff, micOn, speak } from "../audio";
+import { isElectron } from "../voice-route";
 import { PAUSE, save, useBuddy, type PausePref } from "../store";
 import { api, openKiteLogin } from "../format";
 import { DEMO } from "../socket";
@@ -64,7 +65,33 @@ function VoiceTab() {
         {(Object.keys(PAUSE) as PausePref[]).map((k) => <MenuItem key={k} value={k}>{PAUSE[k].label}</MenuItem>)}
       </TextField>
       <Lead>How long a silence means you've finished. Shorter is faster; longer lets you pause mid-sentence without being cut off.</Lead>
+      {!DEMO && isElectron(navigator.userAgent) && <TalkKeySettings />}
     </Box>
+  );
+}
+
+/** INPUT_MONITORING_SETTINGS in apps/desktop/src/engine-env.ts: the only settings pane Buddy may open. */
+const INPUT_MONITORING = "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent";
+
+/** Desktop push-to-talk: the floating pill on/off, the talk key, and the Input Monitoring permission it needs. */
+function TalkKeySettings() {
+  const permission = useBuddy((s) => s.health?.keysPermission);
+  const [pill, setPill] = useState<boolean | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => { api<{ pill: boolean }>("/api/talk").then((t) => setPill(t.pill)).catch((e: Error) => setError(e.message)); }, []);
+  const toggle = (on: boolean) => { setPill(on); api("/api/talk", { pill: on }).catch((e: Error) => { setPill(!on); setError(e.message); }); };
+  return (
+    <>
+      <FormControlLabel control={<Switch checked={pill ?? true} disabled={pill === null} onChange={(e) => toggle(e.target.checked)} />} label="Floating pill" />
+      <Lead>Hold <b>Left Option</b> on its own, speak, and let go: Buddy hears you from any app, through the pill at the bottom of the screen. Left Option with any other key is typing, and is ignored.</Lead>
+      <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}>
+        <Typography variant="body2">Talk key permission</Typography>
+        {permission === "granted" ? <Tag tone="ok">Allowed</Tag> : permission === "denied" ? <Tag tone="warn">Not allowed</Tag> : <Tag>Not running</Tag>}
+        {permission !== "granted" && <Button variant="tonal" onClick={() => window.open(INPUT_MONITORING)}>Open Input Monitoring settings</Button>}
+      </Box>
+      {permission !== "granted" && <Lead>macOS asks once to let Buddy notice the talk key (Input Monitoring). Buddy only watches modifier keys, never what you type.</Lead>}
+      {error && <Alert severity="error" variant="outlined">{error}</Alert>}
+    </>
   );
 }
 

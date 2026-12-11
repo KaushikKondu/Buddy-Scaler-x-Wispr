@@ -4,6 +4,31 @@ import { bargeInActive, PAUSE, useBuddy } from "./store";
 import { DEMO, send } from "./socket";
 import { attachVoice, buddyWord, detachVoice } from "./voice";
 import { isElectron, recogniserErrorAction, speechRoute } from "./voice-route";
+import { PTT_GUARD_MS, shouldSendVadSegment } from "./ptt";
+
+// The engine needs to know when Buddy is speaking: a push-to-talk hold that starts then is a barge-in.
+useBuddy.subscribe((s, prev) => { if (s.speaking !== prev.speaking) send({ type: "speaking", speaking: s.speaking }); });
+
+// ---------------------------------------------------------------------------
+// Push-to-talk (desktop): the floating pill records while the talk key is held; this window steps aside.
+// ---------------------------------------------------------------------------
+let pttActive = false;
+let pttEndedAt: number | null = null;
+let pttResume: ReturnType<typeof setTimeout> | undefined;
+
+/** The talk key went down (stop talking, stop listening) or up (listen again shortly after). */
+export function onPtt(down: boolean) {
+  clearTimeout(pttResume);
+  if (down) {
+    pttActive = true;
+    stopSpeaking();
+    pauseListening();
+    return;
+  }
+  pttActive = false;
+  pttEndedAt = Date.now();
+  pttResume = setTimeout(resumeListening, PTT_GUARD_MS);
+}
 
 // ---------------------------------------------------------------------------
 // Voice output: pick the most natural voice available and speak numbers the way traders say them.
@@ -214,6 +239,7 @@ export async function micOn(): Promise<void> {
       onSpeechEnd: (audio: Float32Array) => {
         const barge = startedWhileSpeaking;
         startedWhileSpeaking = false;
+        if (!shouldSendVadSegment({ pttActive, pttEndedAt, now: Date.now() })) return; // the pill has this one
         if (audio.length > 16000 * 15) return;
         if ((barge || isSpeaking()) && !bargeInActive()) return; // without barge-in, never transcribe over Buddy
         send({ type: "audio", wavBase64: toBase64(encodeWav(audio)), bargeIn: barge });
