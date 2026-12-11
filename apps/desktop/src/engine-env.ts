@@ -91,3 +91,11 @@ export function kiteHandBack(url: string, origin: string): string | null {
   if (state && /^[0-9a-f]{32}$/.test(state)) q.set("state", state);
   return `${origin}/api/kite/callback?${q.toString()}`;
 }
+
+/** System Settings → Privacy & Security → Input Monitoring, where the push-to-talk key helper is allowed. */
+export const INPUT_MONITORING_SETTINGS = "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent";
+
+/** Links the app may hand to the system: https pages, and exactly the Input Monitoring settings pane. */
+export function externalLinkAllowed(url: string): boolean {
+  return url.startsWith("https://") || url === INPUT_MONITORING_SETTINGS;
+}

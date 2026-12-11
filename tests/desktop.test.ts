@@ -81,3 +81,46 @@ describe("Zerodha login hand-back", () => {
     expect(kiteHandBack("https://evil.example/?request_token=<script>", O)).toBeNull();
   });
 });
+
+import { parseKeyLine } from "../apps/desktop/src/keys.js";
+import { pillBounds } from "../apps/desktop/src/pill-layout.js";
+
+describe("push-to-talk key helper protocol", () => {
+  it("reads key, chord and permission lines", () => {
+    expect(parseKeyLine('{"key":"leftOption","down":true}')).toEqual({ kind: "key", key: "leftOption", down: true });
+    expect(parseKeyLine('{"key":"rightCommand","down":false}')).toEqual({ kind: "key", key: "rightCommand", down: false });
+    expect(parseKeyLine('{"chord":true}')).toEqual({ kind: "chord" });
+    expect(parseKeyLine('{"permission":"denied"}')).toEqual({ kind: "permission", state: "denied" });
+    expect(parseKeyLine('{"permission":"granted"}')).toEqual({ kind: "permission", state: "granted" });
+  });
+  it("ignores anything else", () => {
+    for (const l of ["", "not json", '{"key":"capsLock","down":true}', '{"key":"leftOption"}', '{"permission":"maybe"}', "[]", "null"]) expect(parseKeyLine(l), l).toBeNull();
+  });
+});
+
+describe("floating pill position", () => {
+  const work = { x: 0, y: 25, width: 1440, height: 850 };
+  const size = { width: 360, height: 140 };
+  it("sits bottom-centre, 24 px above the bottom of the work area", () => {
+    expect(pillBounds(work, size)).toEqual({ x: 540, y: 25 + 850 - 140 - 24, width: 360, height: 140 });
+  });
+  it("keeps where the trader dragged it, if that is still on screen", () => {
+    expect(pillBounds(work, size, { x: 100, y: 200 })).toEqual({ x: 100, y: 200, width: 360, height: 140 });
+  });
+  it("comes back to bottom-centre if the saved spot is off screen (monitor unplugged)", () => {
+    expect(pillBounds(work, size, { x: 2500, y: 200 })).toEqual(pillBounds(work, size));
+  });
+});
+
+import { externalLinkAllowed, INPUT_MONITORING_SETTINGS } from "../apps/desktop/src/engine-env.js";
+
+describe("links Buddy may open outside the app", () => {
+  it("https pages, and exactly the Input Monitoring settings pane", () => {
+    expect(externalLinkAllowed("https://zerodha.com")).toBe(true);
+    expect(externalLinkAllowed(INPUT_MONITORING_SETTINGS)).toBe(true);
+    expect(INPUT_MONITORING_SETTINGS).toBe("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent");
+  });
+  it("nothing else (other settings panes, file:, http:, custom schemes)", () => {
+    for (const u of ["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility", "file:///etc/passwd", "http://example.com", "buddy://auth?ott=x", "javascript:alert(1)"]) expect(externalLinkAllowed(u), u).toBe(false);
+  });
+});
