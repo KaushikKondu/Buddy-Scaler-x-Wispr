@@ -144,17 +144,19 @@ export class Conversation {
   get isBusy() { return this.busy; }
 
   // ---------- entry point ----------
-  async handle(text: string, opts: { uncertainNumbers?: number[]; bargeIn?: boolean; voice?: boolean; sttMs?: number; stt?: "cloud" | "local" } = {}): Promise<void> {
+  async handle(text: string, opts: { uncertainNumbers?: number[]; bargeIn?: boolean; voice?: boolean; sttMs?: number; stt?: "cloud" | "local"; ptt?: boolean } = {}): Promise<void> {
     this.t0 = this.now() - (opts.sttMs ?? 0);
     this.sttMs = opts.sttMs;
     this.stt = opts.stt;
     try { await this.handleInner(text, opts); } finally { this.t0 = 0; this.sttMs = undefined; this.stt = undefined; }
   }
 
-  private async handleInner(text: string, opts: { uncertainNumbers?: number[]; bargeIn?: boolean; voice?: boolean }): Promise<void> {
+  private async handleInner(text: string, opts: { uncertainNumbers?: number[]; bargeIn?: boolean; voice?: boolean; ptt?: boolean }): Promise<void> {
     this.d.audit("utterance", { text, bargeIn: opts.bargeIn, voice: opts.voice });
     // Buddy's own voice coming back through the mic (laptop speakers) must never be treated as a command.
-    if ((opts.voice || opts.bargeIn) && this.isEcho(text, !!opts.bargeIn)) { this.d.audit("echo_dropped", { text }); this.state("listening"); return; }
+    // Push-to-talk stops Buddy's voice at key-down and keeps it quiet during the hold, so a barge-in there gets the
+    // normal echo rule; the loose one is for an always-on mic that hears the speakers.
+    if ((opts.voice || opts.bargeIn) && this.isEcho(text, !!opts.bargeIn && !opts.ptt)) { this.d.audit("echo_dropped", { text }); this.state("listening"); return; }
     this.remember("trader", text);
     if (this.busy) { this.reply("Still placing your last order. One moment."); return; }
     this.state("processing");

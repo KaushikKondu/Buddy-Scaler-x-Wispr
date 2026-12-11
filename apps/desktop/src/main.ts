@@ -80,7 +80,12 @@ function startKeys() {
     if (e.kind === "key") engine?.postMessage({ type: "key", key: e.key, down: e.down });
     else if (e.kind === "chord") engine?.postMessage({ type: "chord" });
     else engine?.postMessage({ type: "keys-permission", state: e.state });
-  }, () => engine?.postMessage({ type: "keys-gone" }));
+  }, () => engine?.postMessage({ type: "keys-gone" }), {
+    onGiveUp: () => {
+      console.warn("[buddy] The push-to-talk key helper keeps stopping; the talk key is off until Buddy restarts.");
+      engine?.postMessage({ type: "keys-permission", state: "unavailable" });
+    },
+  });
 }
 const accounts = () => accountsUrl(process.env, fileConfig(), typeof __BUDDY_ACCOUNTS_URL__ === "string" ? __BUDDY_ACCOUNTS_URL__ : undefined);
 

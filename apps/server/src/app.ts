@@ -730,7 +730,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
             // Push-to-talk: the pill's recording counts only right after a normal release; while the talk key is
             // (or was just) held, the main window's own mic is ignored, so one command never becomes two orders.
             const fromPill = msg.source === "pill";
-            if (fromPill ? !ptt.acceptsPillAudio() : ptt.blocksOtherAudio()) { audit("audio_dropped_ptt", { source: msg.source ?? "main" }); break; }
+            if (fromPill ? !ptt.takePillAudio() : ptt.blocksOtherAudio()) { audit("audio_dropped_ptt", { source: msg.source ?? "main" }); break; }
             send({ type: "state", state: "processing" });
             const wav = Buffer.from(msg.wavBase64, "base64");
             if (wav.length > 2_000_000) break;
@@ -749,7 +749,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
               break;
             }
             send({ type: "transcript", text: tr.text, source: "voice" });
-            await conversation.handle(tr.text, { uncertainNumbers: tr.uncertainNumbers, bargeIn: msg.bargeIn || (fromPill && ptt.bargeIn()), voice: true, sttMs, stt });
+            await conversation.handle(tr.text, { uncertainNumbers: tr.uncertainNumbers, bargeIn: msg.bargeIn || (fromPill && ptt.bargeIn()), voice: true, sttMs, stt, ptt: fromPill });
             break;
           }
           case "confirm": await conversation.confirmButton(); break;

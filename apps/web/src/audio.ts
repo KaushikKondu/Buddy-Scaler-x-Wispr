@@ -4,7 +4,7 @@ import { bargeInActive, PAUSE, useBuddy } from "./store";
 import { DEMO, send } from "./socket";
 import { attachVoice, buddyWord, detachVoice } from "./voice";
 import { isElectron, recogniserErrorAction, speechRoute } from "./voice-route";
-import { PTT_GUARD_MS, shouldSendVadSegment } from "./ptt";
+import { PTT_GUARD_MS, PttGate } from "./ptt";
 
 // The engine needs to know when Buddy is speaking: a push-to-talk hold that starts then is a barge-in.
 useBuddy.subscribe((s, prev) => { if (s.speaking !== prev.speaking) send({ type: "speaking", speaking: s.speaking }); });
@@ -12,21 +12,19 @@ useBuddy.subscribe((s, prev) => { if (s.speaking !== prev.speaking) send({ type:
 // ---------------------------------------------------------------------------
 // Push-to-talk (desktop): the floating pill records while the talk key is held; this window steps aside.
 // ---------------------------------------------------------------------------
-let pttActive = false;
-let pttEndedAt: number | null = null;
+const ptt = new PttGate();
 let pttResume: ReturnType<typeof setTimeout> | undefined;
 
 /** The talk key went down (stop talking, stop listening) or up (listen again shortly after). */
 export function onPtt(down: boolean) {
   clearTimeout(pttResume);
   if (down) {
-    pttActive = true;
+    ptt.down(Date.now());
     stopSpeaking();
     pauseListening();
     return;
   }
-  pttActive = false;
-  pttEndedAt = Date.now();
+  ptt.up(Date.now());
   pttResume = setTimeout(resumeListening, PTT_GUARD_MS);
 }
 
@@ -95,6 +93,7 @@ export function stopSpeaking() {
 export function speak(text: string, force = false) {
   const synth = window.speechSynthesis;
   if (!synth) return;
+  if (!ptt.canSpeak()) return; // the talk key is held: speech would play into the pill's recording (the pill shows replies)
   synth.cancel(); // never queue: the newest reply wins
   const u = new SpeechSynthesisUtterance(speakable(text));
   const voice = chosenVoice();
@@ -131,6 +130,7 @@ export function speak(text: string, force = false) {
 let vad: MicVAD | null = null;
 let stream: MediaStream | null = null;
 let startedWhileSpeaking = false;
+let segment: { start: number } | null = null;
 
 type Rec = { lang: string; continuous: boolean; interimResults: boolean; start(): void; stop(): void; abort(): void;
   onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }> }) => void) | null;
@@ -144,6 +144,7 @@ function pauseListening() {
 }
 function resumeListening() {
   if (!useBuddy.getState().micOn) return;
+  if (!ptt.canResume()) return; // e.g. stopping Buddy's speech at key-down ends it, and its handler resumes the mic
   vad?.start();
   if (rec && recPaused) { recPaused = false; try { rec.start(); } catch { /* already running */ } }
 }
@@ -229,6 +230,7 @@ export async function micOn(): Promise<void> {
       minSpeechFrames: 9, // ignore blips shorter than ~300 ms
       preSpeechPadFrames: 10,
       onSpeechStart: () => {
+        segment = ptt.segmentStart(Date.now());
         startedWhileSpeaking = isSpeaking();
         if (!startedWhileSpeaking) useBuddy.getState().set({ uiState: "listening" });
       },
@@ -239,7 +241,9 @@ export async function micOn(): Promise<void> {
       onSpeechEnd: (audio: Float32Array) => {
         const barge = startedWhileSpeaking;
         startedWhileSpeaking = false;
-        if (!shouldSendVadSegment({ pttActive, pttEndedAt, now: Date.now() })) return; // the pill has this one
+        const seg = segment;
+        segment = null;
+        if (seg && !ptt.segmentAllowed(seg, Date.now())) return; // said during or right after a hold: the pill has it
         if (audio.length > 16000 * 15) return;
         if ((barge || isSpeaking()) && !bargeInActive()) return; // without barge-in, never transcribe over Buddy
         send({ type: "audio", wavBase64: toBase64(encodeWav(audio)), bargeIn: barge });

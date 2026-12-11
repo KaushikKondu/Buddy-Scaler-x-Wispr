@@ -31,9 +31,9 @@ afterEach(async () => {
 });
 
 /** A Buddy server, like one desktop app on one Mac, with its own data folder (or a given one: the same Mac again). */
-async function device(opts: { dir?: string; url?: string; live?: boolean } = {}) {
+async function device(opts: { dir?: string; url?: string; live?: boolean; onPill?: (show: boolean) => void } = {}) {
   const env = { BUDDY_DATA_DIR: opts.dir ?? tmp(), ACCOUNTS_URL: opts.url ?? backendUrl, ...(opts.live ? { ALLOW_LIVE: "true" } : {}) };
-  const s = await buildApp({ config: loadConfig(env as NodeJS.ProcessEnv), tickMs: 0, whisperHealth: false });
+  const s = await buildApp({ config: loadConfig(env as NodeJS.ProcessEnv), tickMs: 0, whisperHealth: false, onPill: opts.onPill });
   servers.push(s);
   return s;
 }
@@ -336,4 +336,32 @@ describe("logging out", () => {
     const again = await device({ dir, url: acc.url });
     expect((await get(again, "/api/account")).status).toBe("signed_out"); // no saved login or copy left behind
   }, 15_000);
+});
+
+describe("push-to-talk follows sign-in", () => {
+  it("no pill while signed out; signing out mid-hold cancels the hold and the key then does nothing", async () => {
+    const pills: boolean[] = [];
+    const s = await device({ onPill: (show) => pills.push(show) });
+    expect(pills).toEqual([false]);
+    await signedUpVerified(s);
+    await s.app.listen({ port: 0, host: "127.0.0.1" });
+    const got: Array<{ type: string; down?: boolean; cancelled?: boolean }> = [];
+    const ws = new WebSocket(`ws://127.0.0.1:${(s.app.server.address() as AddressInfo).port}/ws`);
+    ws.onmessage = (m) => got.push(JSON.parse(String(m.data)));
+    await new Promise((r) => { ws.onopen = r; });
+    await settle();
+    expect(pills.at(-1)).toBe(true);
+    s.talk.keyEvent("leftOption", true);
+    await settle(100);
+    expect(got.filter((m) => m.type === "ptt")).toEqual([{ type: "ptt", down: true }]);
+    await post(s, "/api/account/logout");
+    await settle();
+    expect(got.filter((m) => m.type === "ptt").at(-1)).toEqual({ type: "ptt", down: false, cancelled: true });
+    expect(pills.at(-1)).toBe(false);
+    s.talk.keyEvent("leftOption", false);
+    s.talk.keyEvent("leftOption", true);
+    await settle(100);
+    expect(got.filter((m) => m.type === "ptt")).toHaveLength(2);
+    ws.close();
+  });
 });

@@ -26,6 +26,14 @@ describe("pill display state", () => {
     expect(pillReducer(s, { type: "tick" }, 16_001).phase).toBe("idle");
   });
 
+  it("never stays on 'Working…': with no answer (nothing heard, clip dropped) it goes back to idle after 15 s", () => {
+    let s = pillReducer(pillReducer(initialPill, { type: "ptt-down" }, 0), { type: "ptt-up" }, 1_000);
+    expect(pillReducer(s, { type: "tick" }, 15_900).phase).toBe("processing");
+    expect(pillReducer(s, { type: "tick" }, 16_100).phase).toBe("idle");
+    s = pillReducer(s, { type: "reply", text: "Bought." }, 14_000); // an answer extends it as usual
+    expect(pillReducer(s, { type: "tick" }, 16_100).phase).toBe("reply");
+  });
+
   it("ignores replies that don't follow its own command", () => {
     expect(run([{ type: "reply", text: "Your Zerodha session has ended." }]).phase).toBe("idle");
   });

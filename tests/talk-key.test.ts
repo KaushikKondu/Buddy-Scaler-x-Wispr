@@ -24,6 +24,13 @@ describe("push-to-talk: hold Left Option alone", () => {
     expect(c.acceptsPillAudio()).toBe(true);
   });
 
+  it("the pill's recording is taken once per hold (a second copy can never become a second order)", () => {
+    hold(400);
+    expect(c.takePillAudio()).toBe(true);
+    expect(c.takePillAudio()).toBe(false);
+    expect(c.acceptsPillAudio()).toBe(false);
+  });
+
   it("other keys do nothing", () => {
     c.keyEvent("rightOption", true); c.keyEvent("rightOption", false);
     c.keyEvent("leftCommand", true); c.keyEvent("leftCommand", false);

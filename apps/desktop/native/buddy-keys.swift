@@ -26,8 +26,11 @@ var tap: CFMachPort?
 
 let callback: CGEventTapCallBack = { _, type, event, _ in
     // The system turns a slow or interrupted tap off; turn it back on.
+    // Key events may have been missed meanwhile (a release, say): forget what was held and cancel any hold, so
+    // a lost key-up can never join two presses into one long recording.
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
         if let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
+        if !held.isEmpty { held.removeAll(); emit("{\"chord\":true}") }
         return Unmanaged.passUnretained(event)
     }
     if type == .flagsChanged {
@@ -68,18 +71,23 @@ Thread.detachNewThread {
     exit(0)
 }
 
-var granted = CGPreflightListenEventAccess()
+let granted = CGPreflightListenEventAccess()
 if !granted { _ = CGRequestListenEventAccess() } // shows the system prompt once
-if granted && startTap() {
-    emit("{\"permission\":\"granted\"}")
-} else {
-    emit("{\"permission\":\"denied\"}")
-    // Wait for the trader to allow it in System Settings, then start.
-    Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { timer in
-        if CGPreflightListenEventAccess() && startTap() {
-            emit("{\"permission\":\"granted\"}")
-            timer.invalidate()
-        }
+var running = granted && startTap()
+emit(running ? "{\"permission\":\"granted\"}" : "{\"permission\":\"denied\"}")
+// Every 2 s: start once the trader allows it in System Settings; if it is taken away, say so (Buddy cancels any
+// hold) and stop listening.
+Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
+    let ok = CGPreflightListenEventAccess()
+    if ok && !running && startTap() {
+        running = true
+        emit("{\"permission\":\"granted\"}")
+    } else if !ok && running {
+        running = false
+        if let t = tap { CGEvent.tapEnable(tap: t, enable: false); CFMachPortInvalidate(t) }
+        tap = nil
+        held.removeAll()
+        emit("{\"permission\":\"denied\"}")
     }
 }
 CFRunLoopRun()

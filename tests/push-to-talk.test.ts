@@ -33,7 +33,7 @@ describe("push-to-talk in the engine", () => {
     dir = mkdtempSync(join(tmpdir(), "buddy-ptt-"));
     whisper = createServer((_req, res) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ text: heard })); });
     await new Promise<void>((r) => whisper.listen(0, "127.0.0.1", r));
-    pills = []; sizes = [];
+    pills = []; sizes = []; heard = "buy 10 shares reliance";
     ctx = await buildApp({
       config: loadConfig({ BUDDY_DATA_DIR: dir, WHISPER_URL: `http://127.0.0.1:${(whisper.address() as AddressInfo).port}` } as NodeJS.ProcessEnv),
       tickMs: 0, whisperHealth: true, onPill: (show) => pills.push(show), onPillSize: (w, h) => sizes.push([w, h]),
@@ -68,6 +68,15 @@ describe("push-to-talk in the engine", () => {
     expect(audit().find((e) => e.event === "stt")!.data.source).toBe("pill");
   });
 
+  it("takes only one recording per hold", async () => {
+    await hold();
+    send({ type: "audio", wavBase64: wav, source: "pill" });
+    send({ type: "audio", wavBase64: wav, source: "pill" });
+    await waitFor(() => audit().some((e) => e.event === "audio_dropped_ptt"));
+    await waitFor(() => got.some((m) => m.type === "reply" && /Bought 10 RELIANCE/.test(m.text)));
+    expect(audit().filter((e) => e.event === "stt")).toHaveLength(1);
+  });
+
   it("refuses the pill's audio for a hold that was cancelled (Option+arrow while typing)", async () => {
     ctx.talk.keyEvent("leftOption", true);
     await sleep(300);
@@ -87,6 +96,20 @@ describe("push-to-talk in the engine", () => {
     await hold();
     send({ type: "audio", wavBase64: wav, source: "pill" });
     await waitFor(() => got.some((m) => m.type === "reply" && /I was still speaking/.test(m.text)));
+  });
+
+  it("a short command said with the talk key over Buddy's reply is not mistaken for echo", async () => {
+    await hold();
+    send({ type: "audio", wavBase64: wav, source: "pill" });
+    await waitFor(() => got.some((m) => m.type === "reply" && /Bought 10 RELIANCE/.test(m.text)));
+    send({ type: "speaking", speaking: true });
+    await sleep(50);
+    heard = "sell 10 reliance";
+    await sleep(1600); // past the duplicate guard
+    await hold();
+    send({ type: "audio", wavBase64: wav, source: "pill" });
+    await waitFor(() => got.some((m) => m.type === "reply" && /Sold 10 RELIANCE/.test(m.text)));
+    expect(audit().some((e) => e.event === "echo_dropped")).toBe(false);
   });
 
   it("the pill can be turned off: it is hidden and the key does nothing", async () => {

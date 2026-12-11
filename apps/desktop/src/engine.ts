@@ -65,13 +65,13 @@ async function main() {
 
   const stop = () => { void app.close().finally(() => process.exit(0)); };
   parent?.on("message", (e) => {
-    const m = e.data as { type?: string; ott?: string; key?: TalkKeyName; down?: boolean; state?: "granted" | "denied" };
+    const m = e.data as { type?: string; ott?: string; key?: TalkKeyName; down?: boolean; state?: "granted" | "denied" | "unavailable" };
     if (m?.type === "stop") stop();
     // Push-to-talk: what the key helper reports, relayed by the main process.
     if (m?.type === "key" && m.key && typeof m.down === "boolean") talk.keyEvent(m.key, m.down);
     if (m?.type === "chord") talk.chord();
     if (m?.type === "keys-gone") talk.helperGone();
-    if (m?.type === "keys-permission" && (m.state === "granted" || m.state === "denied")) talk.permission(m.state);
+    if (m?.type === "keys-permission" && (m.state === "granted" || m.state === "denied" || m.state === "unavailable")) talk.permission(m.state);
     // Google sign-in finished in the browser, which handed back buddy://auth?ott=… to the main process.
     if (m?.type === "google" && typeof m.ott === "string") {
       completeGoogle(m.ott).catch((err: Error) => app.log.warn({ err: err.message }, "Google sign-in could not be completed"));

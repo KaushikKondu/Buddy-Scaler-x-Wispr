@@ -132,3 +132,40 @@ describe("pill window follows the pill's size", () => {
     expect(resizeAnchored({ x: 640, y: 800, width: 160, height: 44 }, { width: 360, height: 120 })).toEqual({ x: 540, y: 724, width: 360, height: 120 });
   });
 });
+
+import { startKeyHelper } from "../apps/desktop/src/keys.js";
+import { chmodSync, mkdtempSync as mkd, writeFileSync as wf } from "node:fs";
+import { tmpdir as td } from "node:os";
+import { join as pj } from "node:path";
+
+describe("key helper process", () => {
+  const script = (body: string) => { const f = pj(mkd(pj(td(), "buddy-keys-")), "helper.sh"); wf(f, `#!/bin/sh\n${body}\n`); chmodSync(f, 0o755); return f; };
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const until = async (pred: () => boolean, ms = 5000) => { const t = Date.now(); while (!pred() && Date.now() - t < ms) await sleep(10); };
+
+  it("restarts a crashing helper a few times, then gives up and says so (Settings shows 'Not running')", async () => {
+    let gone = 0, gaveUp = 0, lines = 0;
+    const h = startKeyHelper(script('echo \'{"permission":"granted"}\'; exit 1'), () => { lines++; }, () => { gone++; }, { backoffMs: [10, 10], onGiveUp: () => { gaveUp++; } });
+    await until(() => gaveUp > 0);
+    await sleep(50); // nothing more after giving up
+    h.stop();
+    expect({ gone, gaveUp, lines }).toEqual({ gone: 3, gaveUp: 1, lines: 3 });
+  });
+
+  it("a helper that can't start at all (missing, not executable) also ends in 'Not running'", async () => {
+    let gone = 0, gaveUp = 0;
+    const h = startKeyHelper("/nonexistent/buddy-keys", () => undefined, () => { gone++; }, { backoffMs: [10], onGiveUp: () => { gaveUp++; } });
+    await until(() => gaveUp > 0, 1000);
+    h.stop();
+    expect({ gone, gaveUp }).toEqual({ gone: 2, gaveUp: 1 });
+  });
+
+  it("a helper that ran fine for a while gets its retries back", async () => {
+    let gone = 0, gaveUp = 0;
+    const h = startKeyHelper(script("sleep 0.08; exit 1"), () => undefined, () => { gone++; }, { backoffMs: [10], healthyMs: 50, onGiveUp: () => { gaveUp++; } });
+    await until(() => gone >= 3);
+    h.stop();
+    expect(gone).toBeGreaterThanOrEqual(3);
+    expect(gaveUp).toBe(0);
+  });
+});

@@ -23,17 +23,26 @@ export function parseKeyLine(line: string): KeyHelperEvent | null {
 }
 
 const BACKOFF_MS = [1000, 2000, 4000, 8000, 16000];
+/** A helper that ran this long was healthy: its retries start over. */
+const HEALTHY_MS = 60_000;
 
 /**
- * Starts the helper and restarts it if it dies (up to 5 times, backing off). `onGone` runs on every exit, so a
- * hold in progress is cancelled rather than left hanging. The helper quits by itself when its stdin closes.
+ * Starts the helper and restarts it if it dies (up to 5 times in a row, backing off; a run of a minute or more
+ * resets that). `onGone` runs on every exit, so a hold in progress is cancelled rather than left hanging;
+ * `onGiveUp` runs once it stops retrying. The helper quits by itself when its stdin closes.
  */
-export function startKeyHelper(bin: string, on: (e: KeyHelperEvent) => void, onGone: () => void): { stop(): void } {
+export function startKeyHelper(
+  bin: string, on: (e: KeyHelperEvent) => void, onGone: () => void,
+  opts: { backoffMs?: number[]; healthyMs?: number; onGiveUp?: () => void } = {},
+): { stop(): void } {
+  const backoff = opts.backoffMs ?? BACKOFF_MS;
+  const healthyMs = opts.healthyMs ?? HEALTHY_MS;
   let child: ChildProcess | null = null;
   let stopped = false;
   let restarts = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const run = () => {
+    const startedAt = Date.now();
     const c = spawn(bin, [], { stdio: ["pipe", "pipe", "ignore"] });
     child = c;
     let buf = "";
@@ -46,13 +55,20 @@ export function startKeyHelper(bin: string, on: (e: KeyHelperEvent) => void, onG
         if (e) on(e);
       }
     });
-    c.on("error", () => undefined); // a missing binary ends in "exit" too
-    c.on("exit", () => {
+    let ended = false;
+    // A helper that can't start (missing, not executable) gets only "error"; one that ran gets "exit".
+    const onEnd = () => {
+      if (ended) return;
+      ended = true;
       child = null;
       onGone();
-      if (stopped || restarts >= BACKOFF_MS.length) return;
-      timer = setTimeout(run, BACKOFF_MS[restarts++]);
-    });
+      if (stopped) return;
+      if (Date.now() - startedAt >= healthyMs) restarts = 0;
+      if (restarts >= backoff.length) { opts.onGiveUp?.(); return; }
+      timer = setTimeout(run, backoff[restarts++]);
+    };
+    c.on("error", onEnd);
+    c.on("exit", onEnd);
   };
   run();
   return { stop() { stopped = true; clearTimeout(timer); child?.stdin?.end(); child?.kill(); } };

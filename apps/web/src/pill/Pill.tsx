@@ -57,7 +57,8 @@ export function Pill() {
     dispatchAt(cancelled ? { type: "ptt-cancel" } : { type: "ptt-up" });
     void r?.then((recording) => {
       const samples = recording.stop();
-      if (cancelled || samples.length < MIN_SAMPLES) return;
+      if (cancelled) return;
+      if (samples.length < MIN_SAMPLES) { dispatchAt({ type: "ptt-cancel" }); return; } // too short to be speech
       ws.current?.send(JSON.stringify({ type: "audio", wavBase64: toBase64(encodeWav(samples)), source: "pill" }));
     }).catch(() => undefined);
   }
@@ -85,7 +86,7 @@ export function Pill() {
   const live = state.mode === "LIVE";
 
   return (
-    <Box ref={box} onClick={click} title={talking ? "Click to send" : "Hold Left Option, or click, to talk to Buddy"}
+    <Box ref={box} onClick={click} title={talking ? "Click to send" : "Hold Left Option, or click, to talk to Buddy. Drag the amber square to move."}
       sx={{
         display: "inline-flex", flexDirection: "column", gap: 0.5, maxWidth: "26rem", p: "0.4rem 0.75rem",
         borderRadius: state.phase === "reply" || state.phase === "error" ? shape.lg : shape.full,
@@ -94,7 +95,11 @@ export function Pill() {
         boxShadow: talking ? `0 0 18px ${alphaRole("primary", 35)}` : "none", transition: "border-color 150ms, box-shadow 150ms",
       }}>
       <Box sx={{ display: "flex", alignItems: "center", gap: 0.75 }}>
-        <Box sx={{ width: "0.7rem", height: "0.7rem", borderRadius: shape.xs, bgcolor: role("primary"), flexShrink: 0 }} />
+        {/* The grip: drag here to move the pill (a drag area takes no clicks, so it is kept apart from click-to-talk). */}
+        <Box title="Drag to move" onClick={(e) => e.stopPropagation()}
+          sx={{ WebkitAppRegion: "drag", cursor: "grab", p: "0.3rem", m: "-0.3rem", flexShrink: 0, display: "flex" }}>
+          <Box sx={{ width: "0.7rem", height: "0.7rem", borderRadius: shape.xs, bgcolor: role("primary") }} />
+        </Box>
         {talking ? <Bars level={level} />
           : state.phase === "processing" ? <Box component="span" sx={{ font: `500 0.8rem ${fonts.mono}`, color: role("onSurfaceVariant") }}>Working…</Box>
           : null}

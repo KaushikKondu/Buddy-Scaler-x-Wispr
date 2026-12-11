@@ -41,6 +41,8 @@ export class TalkKeyController {
   active() { return this.hold !== null; }
   blocksOtherAudio() { return this.hold !== null || this.now() - this.endedAt < GUARD_MS; }
   acceptsPillAudio() { return this.hold === null && this.lastOk && this.now() - this.endedAt < PILL_AUDIO_MS; }
+  /** Accepts the pill's recording for the last hold once: a second copy (resend, second pill page) is refused. */
+  takePillAudio() { const ok = this.acceptsPillAudio(); this.lastOk = false; return ok; }
   bargeIn() { return this.lastBargeIn; }
 
   private start() {
