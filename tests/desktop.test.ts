@@ -124,3 +124,11 @@ describe("links Buddy may open outside the app", () => {
     for (const u of ["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility", "file:///etc/passwd", "http://example.com", "buddy://auth?ott=x", "javascript:alert(1)"]) expect(externalLinkAllowed(u), u).toBe(false);
   });
 });
+
+import { resizeAnchored } from "../apps/desktop/src/pill-layout.js";
+
+describe("pill window follows the pill's size", () => {
+  it("grows up and out from the same bottom-centre point", () => {
+    expect(resizeAnchored({ x: 640, y: 800, width: 160, height: 44 }, { width: 360, height: 120 })).toEqual({ x: 540, y: 724, width: 360, height: 120 });
+  });
+});

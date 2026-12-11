@@ -250,6 +250,8 @@ export type ClientMessage =
   | { type: "audio"; wavBase64: string; bargeIn?: boolean; source?: "pill" }
   /** The pill was clicked to start or stop talking (works like holding the talk key). */
   | { type: "ptt"; down: boolean }
+  /** The pill's visible size in px, so its window can match it (transparent window areas aren't click-through). */
+  | { type: "pillSize"; width: number; height: number }
   | { type: "confirm" }
   | { type: "cancel" }
   | { type: "mic"; on: boolean }

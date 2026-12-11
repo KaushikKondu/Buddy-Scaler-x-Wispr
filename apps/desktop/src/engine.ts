@@ -57,6 +57,7 @@ async function main() {
     openExternal: parent ? (url) => parent.postMessage({ type: "open-external", url }) : undefined,
     // The floating pill is the main process's window; the engine decides when it shows.
     onPill: parent ? (show) => parent.postMessage({ type: "pill", show }) : undefined,
+    onPillSize: parent ? (width, height) => parent.postMessage({ type: "pill-size", width, height }) : undefined,
   });
   await app.listen({ port: cfg.PORT, host: cfg.HOST });
   app.log.info(`Buddy engine on http://${cfg.HOST}:${cfg.PORT}`);

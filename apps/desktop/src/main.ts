@@ -166,6 +166,7 @@ function startEngine(): Promise<number> {
       }
       if (m?.type === "account-token") saveAccountToken(typeof m.token === "string" ? m.token : null);
       if (m?.type === "pill") { pillWanted = (m as { show?: boolean }).show === true; applyPill(); }
+      if (m?.type === "pill-size" && pill) resizePill(pill, (m as { width: number }).width, (m as { height: number }).height);
       // Only the accounts backend's own pages (Google sign-in) may be opened from the engine.
       if (m?.type === "open-external" && typeof m.url === "string") {
         const base = accounts();

@@ -40,6 +40,8 @@ export interface AppOptions {
   createKiteMarket?: (kc: ReturnType<typeof createKite>, apiKey: string, accessToken: string) => KiteMarket;
   /** Desktop app: show or hide the floating pill (signed in and turned on in Settings). */
   onPill?: (show: boolean) => void;
+  /** Desktop app: the pill's size changed; its window should match (px). */
+  onPillSize?: (width: number, height: number) => void;
 }
 
 /** What the desktop main process feeds in from the key helper. */
@@ -753,6 +755,11 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
           case "confirm": await conversation.confirmButton(); break;
           case "cancel": conversation.cancelButton(); break;
           case "ptt": ptt.click(!!msg.down); break;
+          case "pillSize": {
+            const clamp = (n: unknown, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.ceil(Number(n) || 0)));
+            opts.onPillSize?.(clamp(msg.width, 24, 480), clamp(msg.height, 24, 240));
+            break;
+          }
           case "speaking": ptt.setSpeaking(!!msg.speaking); break;
           case "mic": if (!msg.on) { conversation.micOff(); send({ type: "state", state: "idle" }); } else send({ type: "state", state: "listening" }); break;
         }

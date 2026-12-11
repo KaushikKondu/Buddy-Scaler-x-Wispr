@@ -19,6 +19,7 @@ describe("push-to-talk in the engine", () => {
   let whisper: Server;
   let heard = "buy 10 shares reliance";
   let pills: boolean[];
+  let sizes: Array<[number, number]>;
   let ws: WebSocket;
   let got: ServerMessage[];
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -32,10 +33,10 @@ describe("push-to-talk in the engine", () => {
     dir = mkdtempSync(join(tmpdir(), "buddy-ptt-"));
     whisper = createServer((_req, res) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ text: heard })); });
     await new Promise<void>((r) => whisper.listen(0, "127.0.0.1", r));
-    pills = [];
+    pills = []; sizes = [];
     ctx = await buildApp({
       config: loadConfig({ BUDDY_DATA_DIR: dir, WHISPER_URL: `http://127.0.0.1:${(whisper.address() as AddressInfo).port}` } as NodeJS.ProcessEnv),
-      tickMs: 0, whisperHealth: true, onPill: (show) => pills.push(show),
+      tickMs: 0, whisperHealth: true, onPill: (show) => pills.push(show), onPillSize: (w, h) => sizes.push([w, h]),
     });
     await ctx.app.inject({ method: "POST", url: "/api/risk", payload: DEMO_RISK });
     await ctx.app.listen({ port: 0, host: "127.0.0.1" });
@@ -97,6 +98,13 @@ describe("push-to-talk in the engine", () => {
     await sleep(100);
     expect(got.some((m) => m.type === "ptt")).toBe(false);
     expect((await ctx.app.inject({ url: "/api/talk" })).json()).toMatchObject({ key: "leftOption", pill: false });
+  });
+
+  it("passes the pill's size to the window, kept within sane bounds", async () => {
+    send({ type: "pillSize", width: 212.4, height: 48 });
+    send({ type: "pillSize", width: 5000, height: -3 });
+    await waitFor(() => sizes.length === 2);
+    expect(sizes).toEqual([[213, 48], [480, 24]]);
   });
 
   it("reports the Input Monitoring permission in health", async () => {
