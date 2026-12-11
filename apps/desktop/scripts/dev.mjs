@@ -30,6 +30,12 @@ if (!existsSync(p("../vendor/whisper/bin/whisper-server")) || !existsSync(p("../
   console.warn("  Build it once with: npm run whisper --prefix apps/desktop   (needs cmake: brew install cmake)");
 }
 
+// The push-to-talk key helper (Swift). Built once; without it Buddy runs, just without the talk key.
+if (!existsSync(p("../vendor/keys/buddy-keys"))) {
+  const r = spawnSync("bash", [p("./build-keys.sh")], { cwd: desktop, stdio: "inherit" });
+  if (r.status !== 0) console.warn("\n! The push-to-talk key helper didn't build (needs Xcode Command Line Tools: xcode-select --install). The talk key is off.");
+}
+
 // The electron package exports the path of its downloaded binary.
 const require = createRequire(import.meta.url);
 let electron;

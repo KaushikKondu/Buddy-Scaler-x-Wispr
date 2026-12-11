@@ -10,10 +10,11 @@
     "build": "node scripts/build.mjs",
     "start": "electron .",
     "dev": "node scripts/dev.mjs",
-    "dist": "npm --prefix ../web run build && node scripts/build.mjs && electron-builder --mac",
-    "dist:dir": "npm --prefix ../web run build && node scripts/build.mjs && electron-builder --dir",
+    "dist": "npm --prefix ../web run build && bash scripts/build-keys.sh && node scripts/build.mjs && electron-builder --mac",
+    "dist:dir": "npm --prefix ../web run build && bash scripts/build-keys.sh && node scripts/build.mjs && electron-builder --dir",
     "typecheck": "tsc --noEmit -p .",
-    "whisper": "bash scripts/build-whisper.sh"
+    "whisper": "bash scripts/build-whisper.sh",
+    "keys": "bash scripts/build-keys.sh"
   },
   "devDependencies": {
     "@buddy/broker": "workspace:*",
@@ -51,6 +52,10 @@
       {
         "from": "vendor/whisper",
         "to": "whisper"
+      },
+      {
+        "from": "vendor/keys",
+        "to": "keys"
       }
     ],
     "npmRebuild": false,
@@ -75,7 +80,8 @@
       "entitlements": "build/entitlements.mac.plist",
       "entitlementsInherit": "build/entitlements.mac.plist",
       "binaries": [
-        "Contents/Resources/whisper/bin/whisper-server"
+        "Contents/Resources/whisper/bin/whisper-server",
+        "Contents/Resources/keys/buddy-keys"
       ]
     },
     "win": {
