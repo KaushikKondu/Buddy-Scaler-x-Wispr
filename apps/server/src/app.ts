@@ -1,11 +1,11 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import websocket from "@fastify/websocket";
 import fastifyStatic from "@fastify/static";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { WebSocket } from "ws";
-import { BUDDY_VERSION, type ClientMessage, type HealthStatus, type Instrument, type Margins, type Order, type Position, type RiskSettings, type ServerMessage, type TradingPrefs } from "@buddy/shared";
+import { BUDDY_VERSION, todayPnl, type ClientMessage, type HealthStatus, type Instrument, type Margins, type Order, type Position, type RiskSettings, type ServerMessage, type TradingPrefs } from "@buddy/shared";
 import { InstrumentResolver } from "@buddy/nlu";
 import { BrokerError, indianMarketOpen, OrderRateLimiter, PaperBroker, rateLimited, type Broker } from "@buddy/broker";
 import { loadConfig, type Config } from "./config.js";
@@ -221,6 +221,31 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     if (["order", "risk", "claude_fallback", "kill_switch", "mode", "settings"].includes(event)) account.audit(event, data);
   };
 
+  // Every voice command's audio, kept on this device next to the audit log (its "stt" line names the file), so a
+  // wrong order can be traced to what was said versus what was heard. Kept 30 days.
+  const voiceDir = join(cfg.BUDDY_DATA_DIR, "voice");
+  const VOICE_KEEP_DAYS = 30;
+  const istDate = (d: Date) => new Date(d.getTime() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+  function saveVoice(wav: Buffer): string | undefined {
+    try {
+      const now = new Date();
+      const day = istDate(now);
+      mkdirSync(join(voiceDir, day), { recursive: true });
+      const file = `${day}/${now.toISOString().slice(11, 23).replace(/[:.]/g, "-")}.wav`;
+      writeFileSync(join(voiceDir, file), wav, { mode: 0o600 });
+      return file;
+    } catch { return undefined; } // best effort: never holds up a command
+  }
+  function pruneVoice() {
+    try {
+      const oldest = istDate(new Date(Date.now() - VOICE_KEEP_DAYS * 86_400_000));
+      for (const day of readdirSync(voiceDir)) if (/^\d{4}-\d{2}-\d{2}$/.test(day) && day < oldest) rmSync(join(voiceDir, day), { recursive: true, force: true });
+    } catch { /* no recordings yet */ }
+  }
+  pruneVoice();
+  const voicePruneTimer = setInterval(pruneVoice, 6 * 3600 * 1000);
+  voicePruneTimer.unref?.();
+
   const whisper = new WhisperClient(cfg.WHISPER_URL, () => resolver.vocabulary());
   const cloudStt = new CloudWhisper(openaiKey, { baseUrl: cfg.OPENAI_BASE_URL, model: cfg.OPENAI_STT_MODEL, language: process.env.WHISPER_LANGUAGE }, () => resolver.vocabulary());
   let whisperOk = opts.whisperHealth ?? false;
@@ -249,8 +274,9 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     market.watch([...positions.map((p) => p.tradingsymbol), ...orders.filter((o) => ["OPEN", "TRIGGER_PENDING", "PARTIAL"].includes(o.status)).map((o) => o.tradingsymbol)]);
     send({ type: "positions", positions });
     send({ type: "orders", orders: orders.slice(0, 100) });
-    send({ type: "pnl", realised, unrealised, total: realised + unrealised, margins });
-    send({ type: "risk", settings: settings.risk ?? DEMO_RISK, dailyLossUsed: Math.max(0, -(realised + unrealised)) });
+    const today = todayPnl(positions);
+    send({ type: "pnl", realised, unrealised, total: today, margins });
+    send({ type: "risk", settings: settings.risk ?? DEMO_RISK, dailyLossUsed: Math.max(0, -today) });
   }
   const snapshot = async (maxAgeMs = 5000) => {
     if (!snap || snap.gen !== gen || Date.now() - snap.at > maxAgeMs) {
@@ -433,7 +459,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   const ipTimer = setInterval(() => { if (mode === "LIVE") void ipGuard.check(true); }, 30_000);
   const healthTimer = setInterval(async () => { whisperOk = await whisper.healthy(); send({ type: "health", health: await health() }); }, 10000);
   if (opts.whisperHealth === undefined) void whisper.healthy().then((ok) => { whisperOk = ok; });
-  app.addHook("onClose", async () => { clearTimeout(kiteExpiryTimer); clearInterval(tickTimer); clearInterval(healthTimer); clearInterval(ipTimer); clearInterval(auditTimer); clearTimeout(paperTimer); clearTimeout(resumeTimer); closed = true; await account.flushAudit(); kiteMarket?.stop(); demo.stop(); });
+  app.addHook("onClose", async () => { clearTimeout(kiteExpiryTimer); clearInterval(tickTimer); clearInterval(healthTimer); clearInterval(ipTimer); clearInterval(auditTimer); clearTimeout(paperTimer); clearTimeout(resumeTimer); clearInterval(voicePruneTimer); closed = true; await account.flushAudit(); kiteMarket?.stop(); demo.stop(); });
 
   // ---- routes ----
   // Only Buddy's own window may drive it: browsers let any website call localhost and open websockets to it,
@@ -559,7 +585,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   app.post<{ Body: { on?: boolean } }>("/api/killswitch", async (req) => { killSwitch = !!req.body?.on; saveSettings(); audit("kill_switch", { on: killSwitch }); send({ type: "health", health: await health() }); return { killSwitch }; });
 
   app.post<{ Body: { mode?: string; confirm?: string } }>("/api/mode", async (req, reply) => {
-    if (req.body?.mode === "PAPER") { mode = "PAPER"; pickMarket(); gen++; await refresh(); send({ type: "health", health: await health() }); return { mode }; }
+    if (req.body?.mode === "PAPER") { if (mode !== "PAPER") audit("mode", { mode: "PAPER" }); mode = "PAPER"; pickMarket(); gen++; await refresh(); send({ type: "health", health: await health() }); return { mode }; }
     if (req.body?.mode !== "LIVE") return reply.code(400).send({ error: "mode must be PAPER or LIVE" });
     if (req.body.confirm !== "GO LIVE") return reply.code(400).send({ error: "Type GO LIVE to confirm." });
     if (!cfg.ALLOW_LIVE) return reply.code(403).send({ error: "Live trading isn't available in this version of Buddy. Use the Buddy desktop app to trade live." });
@@ -674,7 +700,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
             const tr = cloudTr ?? (await whisper.transcribe(wav));
             const sttMs = Date.now() - t0;
             const stt = cloudTr ? "cloud" as const : "local" as const;
-            audit("stt", { engine: stt, ms: sttMs, bytes: wav.length });
+            audit("stt", { engine: stt, ms: sttMs, bytes: wav.length, audio: saveVoice(wav), heard: tr.ok ? tr.text : null, reason: tr.ok ? undefined : tr.reason });
             if (!tr.ok) {
               send({ type: "trace", stage: "speech", status: tr.reason === "unavailable" ? "error" : "skip", detail: tr.reason ?? "rejected" });
               if (tr.reason === "unavailable") send({ type: "reply", text: "Speech recognition is unavailable. Please use text input.", speak: false });

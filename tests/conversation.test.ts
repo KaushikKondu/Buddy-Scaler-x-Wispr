@@ -361,3 +361,18 @@ describe("pipeline trace (Flow diagram)", () => {
     expect(blocked.some((x) => x.stage === "broker")).toBe(false);
   });
 });
+
+describe("fixes from the live session of 10 Dec", () => {
+  it("'cancel the stop loss order' cancels the stop loss and keeps the position", async () => {
+    await say("buy 10 shares reliance");
+    expect(await say("set my stop loss at 1300")).toMatch(/Stop loss set/);
+    expect(await say("cancel the stop loss order")).toMatch(/Cancelled your stop loss on RELIANCE/);
+    const s = (await ctx.app.inject({ url: "/api/state" })).json();
+    expect(s.orders.find((o: { orderType: string }) => o.orderType === "SL-M").status).toBe("CANCELLED");
+    expect(s.positions.find((p: { tradingsymbol: string }) => p.tradingsymbol === "RELIANCE").quantity).toBe(10);
+  });
+  it("'lots' heard without a number asks how many instead of buying 1 lot", async () => {
+    expect(await say("buy nifty 24000 ce shlot")).toMatch(/How many lots\?/);
+    expect(await say("2")).toMatch(/Bought 150 NIFTY 24000 CE/);
+  });
+});

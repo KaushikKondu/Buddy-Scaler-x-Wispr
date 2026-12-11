@@ -40,6 +40,7 @@ export interface ParsedIntent {
   slToCost?: boolean;
   fraction?: number; // "aadha" = 0.5
   allPositions?: boolean; // "square off all", "sab nikal do"
+  stopLoss?: boolean; // "cancel the stop loss": the command is about the stop-loss order
   reference?: boolean; // "it", "that", "isko"
   query?: QueryKind;
   confirm?: "YES" | "NO";
@@ -52,7 +53,7 @@ export interface ParsedIntent {
 }
 
 /** Bumped with every change; shown in the UI and /api/health so a stale server or page is obvious. */
-export const BUDDY_VERSION = "1.3.1 · 10 Dec 2026";
+export const BUDDY_VERSION = "1.3.3 · 11 Dec 2026";
 
 /**
  * Order defaults, used whenever the trader doesn't say otherwise. Out of the box: intraday, market order,
@@ -126,9 +127,17 @@ export interface Position {
   ltp: number;
   realised: number;
   unrealised: number;
+  /**
+   * Today's P&L, counted from yesterday's close for a position carried overnight (Kite's m2m; paper's day figure).
+   * When absent, today's P&L is realised + unrealised.
+   */
+  dayPnl?: number;
   stopLoss: number | null;
   target: number | null;
 }
+
+/** Today's P&L across positions: what the daily loss limit and "today's P&L" use. */
+export const todayPnl = (positions: Position[]) => positions.reduce((a, p) => a + (p.dayPnl ?? p.realised + p.unrealised), 0);
 
 export interface Margins {
   available: number;

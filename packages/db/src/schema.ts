@@ -107,8 +107,20 @@ export const paperPositions = pgTable("paper_positions", {
   quantity: integer().notNull(),
   averagePrice: numeric("average_price", { mode: "number" }).notNull(),
   realised: numeric({ mode: "number" }).notNull().default(0),
+  /** For a position carried from an earlier day: yesterday's close, where today's P&L starts. */
+  dayRef: numeric("day_ref", { mode: "number" }),
+  /** Booked today against day_ref: today's realised P&L as shown. */
+  dayRealised: numeric("day_realised", { mode: "number" }).notNull().default(0),
   updatedAt: now(),
 }, (t) => [primaryKey({ columns: [t.userId, t.symbol, t.product] })]);
+
+/** The paper account's running day: which trading day the book belongs to, and P&L booked on earlier days. */
+export const paperAccounts = pgTable("paper_accounts", {
+  userId: text("user_id").primaryKey().references(() => user.id, { onDelete: "cascade" }),
+  day: text(), // trading day (YYYY-MM-DD, from 09:00 IST)
+  carried: numeric({ mode: "number" }).notNull().default(0),
+  updatedAt: now(),
+});
 
 export const auditEvents = pgTable("audit_events", {
   id: text().primaryKey(),

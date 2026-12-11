@@ -132,7 +132,7 @@ describe("sign up, verify, log in", () => {
     expect(r.statusCode).toBe(200);
     const body = json(r);
     expect(body.user).toMatchObject({ email: "karthik@example.com", username: "karthik", emailVerified: true });
-    expect(body.data).toEqual({ settings: { risk: null, prefs: {}, killSwitch: false }, paper: { orders: [], positions: [] }, brokers: [], kite: null });
+    expect(body.data).toEqual({ settings: { risk: null, prefs: {}, killSwitch: false }, paper: { orders: [], positions: [], day: null, carried: 0 }, brokers: [], kite: null });
     expect(json(await ctx.app.inject({ url: "/api/me", headers: auth(body.token) })).emailVerified).toBe(true);
   });
   it("a wrong or reused code is refused with one message, and codes run out after 5 tries", async () => {
@@ -242,7 +242,25 @@ describe("per-user data", () => {
     expect(book.orders[0]).toMatchObject({ tag: "B1", averagePrice: 120.5 });
     expect(book.positions[0]).toMatchObject({ quantity: 75 });
     expect((await ctx.app.inject({ method: "DELETE", url: "/api/me/paper", headers: auth(t) })).statusCode).toBe(200);
-    expect(json(await ctx.app.inject({ url: "/api/me/paper", headers: auth(t) }))).toEqual({ orders: [], positions: [] });
+    expect(json(await ctx.app.inject({ url: "/api/me/paper", headers: auth(t) }))).toEqual({ orders: [], positions: [], day: null, carried: 0 });
+  });
+  it("keeps the paper account's running day and carried P&L, and Reset clears them", async () => {
+    const t = await verifiedUser("karthik");
+    const pos = { symbol: "NIFTY26DEC0124000CE", exchange: "NFO", product: "NRML", quantity: 75, averagePrice: 120.5, realised: 0, dayRef: 131.25, dayRealised: -40 };
+    const put = (payload: object) => ctx.app.inject({ method: "PUT", url: "/api/me/paper", headers: auth(t), payload });
+    expect((await put({ orders: [], positions: [pos], day: "2026-12-10", carried: 1500 })).statusCode).toBe(200);
+    const book = json(await ctx.app.inject({ url: "/api/me/paper", headers: auth(t) }));
+    expect(book).toMatchObject({ day: "2026-12-10", carried: 1500 });
+    expect(book.positions[0]).toMatchObject({ dayRef: 131.25, dayRealised: -40 });
+    // the login answer carries it too
+    const login = json(await ctx.app.inject({ method: "POST", url: "/api/login", payload: { login: "karthik", password: "correct horse battery" } }));
+    expect(login.data.paper).toMatchObject({ day: "2026-12-10", carried: 1500 });
+    // an app from before days were tracked sends no day: the running day is left as it was
+    expect((await put({ orders: [], positions: [] })).statusCode).toBe(200);
+    expect(json(await ctx.app.inject({ url: "/api/me/paper", headers: auth(t) }))).toMatchObject({ day: "2026-12-10", carried: 1500 });
+    expect((await put({ orders: [], positions: [], day: "10-12-2026" })).statusCode).toBe(400);
+    await ctx.app.inject({ method: "DELETE", url: "/api/me/paper", headers: auth(t) });
+    expect(json(await ctx.app.inject({ url: "/api/me/paper", headers: auth(t) }))).toMatchObject({ day: null, carried: 0 });
   });
   it("two users never see each other's settings, paper trades, brokers or audit log", async () => {
     const a = await verifiedUser("alice");

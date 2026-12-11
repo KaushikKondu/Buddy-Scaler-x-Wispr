@@ -4,7 +4,10 @@ import { normalize } from "./normalize.js";
 const BUY = new Set(["buy", "kharido", "kharid", "kharidna", "lelo", "lena", "long", "purchase"]);
 const SELL = new Set(["sell", "becho", "bech", "bechna", "short"]);
 const EXIT = new Set(["exit", "nikalo", "nikal", "close", "squareoff"]);
-const CANCEL = new Set(["cancel", "hatao"]);
+const CANCEL = new Set(["cancel", "hatao", "remove", "delete"]);
+// "hata do" alone is too vague to cancel by rule ("woh wala hata do" goes to the AI and waits for confirm);
+// next to "stop loss" it is clear.
+const HATA = new Set(["hata", "hatado"]);
 const MODIFY = new Set(["make", "change", "modify", "instead", "move", "badlo", "update", "jagah", "replace", "correction"]);
 const REFERENCE = new Set(["it", "that", "isko", "usko", "isse", "use", "ise", "same", "wahi", "wohi", "previous", "pichla", "pehle"]);
 const YES = new Set(["yes", "haan", "ha", "han", "confirm", "confirmed", "ok", "okay", "correct", "sahi", "yep", "yeah"]);
@@ -67,7 +70,9 @@ export function parseCommand(input: string): ParsedIntent {
   // --- action ---
   let action: Action | undefined;
   const slIdx = t.indexOf("sl");
-  if (slIdx >= 0 || (t.includes("cost") && (has(MODIFY) || t.includes("move")))) action = "SET_SL";
+  // "cancel the stop loss", "SL hata do": cancel the stop-loss order, not set one.
+  if (slIdx >= 0 && (has(CANCEL) || has(HATA))) { action = "CANCEL"; intent.stopLoss = true; }
+  else if (slIdx >= 0 || (t.includes("cost") && (has(MODIFY) || t.includes("move")))) action = "SET_SL";
   else if (has(CANCEL)) action = "CANCEL";
   else if (has(EXIT)) action = "EXIT";
   else if (has(BUY)) action = "BUY";
@@ -163,7 +168,7 @@ export function parseCommand(input: string): ParsedIntent {
   });
 
   // --- instrument text: what remains after removing keywords and fillers ---
-  const keywordSets = [BUY, SELL, EXIT, CANCEL, MODIFY, REFERENCE, YES, NO];
+  const keywordSets = [BUY, SELL, EXIT, CANCEL, HATA, MODIFY, REFERENCE, YES, NO];
   const words = t.filter((w, i) => {
     if (used.has(i) || isNum(w)) return false;
     if (FILLERS.has(w)) return false;
@@ -173,6 +178,8 @@ export function parseCommand(input: string): ParsedIntent {
     return true;
   });
   if (words.length > 0) intent.instrumentText = words.join(" ");
+  // "lots" was said but no number was understood (e.g. a misheard "paanch"): ask, never fall back to 1 lot.
+  if (intent.quantity === undefined && intent.unit === undefined && t.some((w) => w === "lot" || w === "lots")) intent.unit = "LOTS";
   // "square off all", "sab nikal do": every open position, not just the last one.
   if (intent.action === "EXIT" && !intent.instrumentText && !intent.reference && t.some((w) => ALL_WORDS.includes(w))) intent.allPositions = true;
 

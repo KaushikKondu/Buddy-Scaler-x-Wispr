@@ -18,6 +18,8 @@ export interface RiskInput {
   requiredMargin: number;
   realisedToday: number;
   unrealisedToday: number;
+  /** Today's P&L when the broker gives it (counts carried positions from yesterday's close); else realised + unrealised. */
+  dayPnl?: number;
   killSwitch: boolean;
   marketOpen: boolean;
 }
@@ -69,7 +71,7 @@ export function evaluateRisk(input: RiskInput): RiskDecision {
     if (order.lots !== null && order.lots > settings.maxLots) blocks.push(`${order.lots} lots is above your limit of ${settings.maxLots} lots per order.`);
     if (order.quantity > settings.maxQuantity) blocks.push(`Quantity ${order.quantity} is above your limit of ${settings.maxQuantity}.`);
 
-    const dayPnl = input.realisedToday + input.unrealisedToday;
+    const dayPnl = input.dayPnl ?? input.realisedToday + input.unrealisedToday;
     if (-dayPnl >= settings.dailyLossLimit) blocks.push(`Daily loss limit of ${inr(settings.dailyLossLimit)} is reached.`);
 
     const opensNew = !existing;

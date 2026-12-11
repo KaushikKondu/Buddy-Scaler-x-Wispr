@@ -4,13 +4,16 @@ export interface OrderChanges {
   quantity?: number;
   price?: number;
   triggerPrice?: number;
+  /** Turn a pending order (e.g. a stop loss) into a market order: it fills at once. */
+  orderType?: "MARKET";
 }
 
 /** Every execution target (paper, Kite, test mock) implements this; nothing else may place orders. */
 export interface Broker {
   readonly name: "PAPER" | "KITE" | "MOCK";
   placeOrder(req: OrderRequest): Promise<Order>;
-  modifyOrder(orderId: string, changes: OrderChanges): Promise<Order>;
+  /** `known`: the order as last seen, so a broker can answer without reading it back (a market conversion fills over its order updates). */
+  modifyOrder(orderId: string, changes: OrderChanges, known?: Order): Promise<Order>;
   cancelOrder(orderId: string): Promise<Order>;
   orders(): Promise<Order[]>;
   positions(): Promise<Position[]>;

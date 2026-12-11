@@ -8,6 +8,11 @@ const MISHEARINGS: Array<[RegExp, string]> = [
   [/\blard\b/g, "lot"],
   [/\blaut\b/g, "lot"],
   [/\blots?s\b/g, "lots"],
+  [/\b(shlots?|slots?|lote|lotes)\b/g, "lots"], // "paan shlot" = five lots
+  [/\bkharidlo\b/g, "kharid lo"],
+  [/\bbechdo\b/g, "becho"],
+  [/\b(put|call)(ke|ka)\b/g, "$1 $2"], // "84400 putke" = "84400 put ke"
+  [/(\d)\s+(foot|food)\b/g, "$1 put"], // "84400 foot ke" = put; only right after a strike, so "foot" alone stays a word
   [/\bsee ee\b/g, "ce"],
   [/\bc e\b/g, "ce"],
   [/\bp e\b/g, "pe"],
@@ -43,7 +48,7 @@ const UNITS: Record<string, number> = {
   eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19,
   twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90,
   // Hindi
-  ek: 1, teen: 3, char: 4, chaar: 4, paanch: 5, panch: 5, chhe: 6, che: 6, chhah: 6, saat: 7, aath: 8, nau: 9, das: 10,
+  ek: 1, teen: 3, char: 4, chaar: 4, paanch: 5, panch: 5, paan: 5, paach: 5, chhe: 6, che: 6, chhah: 6, saat: 7, aath: 8, nau: 9, das: 10,
   gyarah: 11, barah: 12, pandrah: 15, bees: 20, pachees: 25, tees: 30, chalees: 40, pachaas: 50, pachas: 50,
 };
 const HALVES: Record<string, number> = { dedh: 1.5, dhai: 2.5, adhai: 2.5 };
