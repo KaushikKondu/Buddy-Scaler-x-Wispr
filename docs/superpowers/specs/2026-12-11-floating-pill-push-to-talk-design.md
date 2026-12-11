@@ -20,8 +20,8 @@ disappears.
    turned on only in the app (never by voice), the kill switch still applies.
 2. **Hotkey = hold a modifier key, implemented with a small native Swift helper (approach 1).**
 3. **Not Fn: Buddy uses a different key from Wispr Flow** (the trader runs Wispr on Fn; the helper can only listen,
-   so one Fn press would have Wispr type the order into the focused app while Buddy places it). Default talk key:
-   **Right Option**. The key must be changeable **per user in Settings later on**; this version ships the default
+   so one Fn press would have Wispr type the order into the focused app while Buddy places it). Talk key on the trader's Mac:
+   **Left Option** (trader's choice, 11 Dec). The key must be changeable **per user in Settings later on**; this version ships the default
    and keeps the key a setting internally, so the picker is a small follow-up.
 4. **Talk key while Buddy is speaking: the key stops Buddy talking, and the existing barge-in rule still applies**
    — a "confirm" said over a read-back Buddy hadn't finished is refused ("I was still speaking. Please say confirm
@@ -41,7 +41,7 @@ disappears.
 
 - A pill window that floats above every app, including full-screen apps and all Spaces, **without taking focus**
   from the app the trader is in.
-- Hold the talk key (**Right Option**) → pill shows "listening" with a live level/waveform; release → audio goes to
+- Hold the talk key (**Left Option**) → pill shows "listening" with a live level/waveform; release → audio goes to
   the engine; the pill shows what was heard and Buddy's reply.
 - The pill always shows the trading mode (**PAPER** / **LIVE**) so a live order is never placed unknowingly.
 - Clicking the pill toggles talk (click to start, click to stop) as a mouse alternative.
@@ -52,7 +52,7 @@ disappears.
 ## Non-goals (this version)
 
 - Text insertion / dictation into other apps (Wispr's main feature) — Buddy's commands go to its own engine.
-- The per-user talk-key picker in Settings (trader: "later on"). v1 ships Right Option; the helper already reports
+- The per-user talk-key picker in Settings (trader: "later on"). v1 ships Left Option; the helper already reports
   every modifier key, so the picker is a UI + one stored value.
 - Double-tap "hands-free" mode, key combos (e.g. Option+Space). *(My call: v1 is hold-to-talk + click-to-toggle.)*
 - Windows/Linux. Buddy only builds for macOS today.
@@ -87,7 +87,7 @@ disappears.
 ```
 Swift helper (buddy-keys)  --JSON lines on stdout-->  Electron main  --postMessage-->  engine
    listen-only CGEventTap                              spawns helper,                   broadcasts
-   flagsChanged: Fn, Right Option                      shows pill window                { type:"ptt", down }
+   flagsChanged: modifier keys,                       shows pill window                { type:"ptt", down }
    permission check/request                                                              to every /ws client
                                                                                               |
                          pill window (same origin, own page)  <-------------------------------+
@@ -104,10 +104,11 @@ Swift helper (buddy-keys)  --JSON lines on stdout-->  Electron main  --postMessa
   side — Right/Left Option (61/58), Right/Left Command (54/55), Right/Left Control (62/59), Right/Left Shift (60/56),
   Fn (63) — as one JSON line each: `{"key":"rightOption","down":true}`. Which one is the talk key is decided by the
   engine (so the future per-user picker needs no helper change).
-- A modifier held as part of a chord is still reported; the engine only treats a hold of the talk key **alone**
-  as push-to-talk: if another modifier goes down during the hold, the hold is cancelled. *(My call. The helper does
-  not see letter keys, so Right Option + a letter, e.g. typing an accent, can still start a short recording; a hold
-  under 250 ms is ignored and a garbled clip at worst gets "I didn't understand", never an order.)*
+- **Only a hold of the talk key on its own is push-to-talk.** Left Option is also used while typing (Option+←/→ to
+  jump words, Option+letter for special characters), so the tap also listens to `keyDown` **only to notice that
+  some other key was pressed** during a hold; it then emits `{"chord":true}` and the engine cancels that hold
+  (recording discarded, nothing sent). Another modifier going down during the hold cancels it too. The helper never
+  reports or logs which key was pressed; the keyDown handler is a single boolean. *(My call, needed for Left Option.)*
 - Never reads key-down/key-up of ordinary keys; never logs.
 - At start: `CGPreflightListenEventAccess()`; if false, `CGRequestListenEventAccess()` and emit
   `{"permission":"denied"}`, then poll every 2 s and start the tap once granted (`{"permission":"granted"}`).
@@ -137,7 +138,7 @@ Swift helper (buddy-keys)  --JSON lines on stdout-->  Electron main  --postMessa
 - `app.ts`:
   - Talk key and pill on/off are settings **per user on this Mac**: stored in the engine's local data folder keyed
     by the signed-in user id (no accounts-backend change, no redeploy; the backend's prefs schema only accepts
-    `product`/`orderType`). Defaults: talk key **Right Option**, pill **on**. *(My call, refined by "for each user".)*
+    `product`/`orderType`). Defaults: talk key **Left Option**, pill **on**. *(My call, refined by "for each user".)*
   - On a key event for the chosen key: broadcast `ServerMessage { type: "ptt", down: boolean, startedAt }` to every
     socket. Ignored when signed out (`needsLogin()`), as all voice is.
   - **Stuck-key guard:** if `down` lasts > 30 s, broadcast `{ type: "ptt", down: false, cancelled: true }` — the pill
@@ -180,7 +181,7 @@ Swift helper (buddy-keys)  --JSON lines on stdout-->  Electron main  --postMessa
 ### 6. Main window
 
 - On `ptt down`: pause its VAD (`pauseListening`) and drop anything already captured; on `ptt up`: resume.
-- **Settings → Voice:** "Floating pill" on/off, the talk key shown (Right Option; picker later), permission status
+- **Settings → Voice:** "Floating pill" on/off, the talk key shown (Left Option; picker later), permission status
   with a button that opens System Settings → Privacy & Security → Input Monitoring
   (`x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent`). Built from existing Settings
   patterns. On `ptt down` it also stops any text-to-speech in progress.
@@ -188,13 +189,13 @@ Swift helper (buddy-keys)  --JSON lines on stdout-->  Electron main  --postMessa
 ## Testing
 
 - Engine tests (vitest, root `tests/`): talk-key event → `ptt` broadcast; other keys ignored; a second modifier
-  during the hold cancels it; stuck-key cancel after 30 s (fake timers); non-pill audio dropped during PTT; pill
+  or any other key (chord) during the hold cancels it; stuck-key cancel after 30 s (fake timers); non-pill audio dropped during PTT; pill
   audio accepted and audited with `source: "pill"`; a "confirm" via the pill during a read-back is refused as
   barge-in; signed-out ignores keys; per-user talk-key setting.
 - Pill page logic (state machine, < 250 ms ignore) as plain functions with unit tests.
-- Manual on this Mac (no automation possible for the tap/permission): permission prompt flow; hold Right Option over
+- Manual on this Mac (no automation possible for the tap/permission): permission prompt flow; hold Left Option over
   Chrome, a full-screen app and a Zoom/Meet call; pill doesn't steal focus; mic indicator only while held; no double
-  order with the main window mic on; Wispr Flow on Fn unaffected; closing the main window quits everything.
+  order with the main window mic on; Option+arrow while typing in another app starts nothing; Wispr Flow on Fn unaffected; closing the main window quits everything.
 
 ## Left to the builder
 
