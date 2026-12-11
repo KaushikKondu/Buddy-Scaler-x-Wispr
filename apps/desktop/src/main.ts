@@ -22,7 +22,7 @@ import { join } from "node:path";
 import { DESKTOP_COOKIE } from "../../server/src/local-auth.js";
 import { accountsUrl, desktopOrigin, desktopToken, engineEnv, externalLinkAllowed, kiteHandBack, oneTimeTokenFrom, whisperArgs, whisperUrl } from "./engine-env.js";
 import { startKeyHelper } from "./keys.js";
-import { createPill } from "./pill.js";
+import { createPill, resizePill } from "./pill.js";
 
 declare const __BUDDY_ACCOUNTS_URL__: string | undefined; // set by scripts/build.mjs from BUDDY_ACCOUNTS_URL at build time
 
