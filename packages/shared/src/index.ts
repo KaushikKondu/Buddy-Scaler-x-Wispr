@@ -181,6 +181,8 @@ export interface HealthStatus {
   ipGuard: "not configured" | "match" | "mismatch" | "unknown";
   /** Kill switch state, so every screen stays in sync when it is set by voice. */
   killSwitch?: boolean;
+  /** Desktop push-to-talk: macOS Input Monitoring permission for the key helper. */
+  keysPermission?: "granted" | "denied" | "unavailable";
   version?: string;
 }
 
@@ -227,7 +229,15 @@ export type ServerMessage =
   /** The signed-in account changed (log in, log out, email verified). */
   | { type: "account"; account: AccountState }
   /** One pipeline stage's outcome for the latest command (drives the Flow diagram). Display only. */
-  | { type: "trace"; stage: TraceStage; status: TraceStatus; detail?: string };
+  | { type: "trace"; stage: TraceStage; status: TraceStatus; detail?: string }
+  /**
+   * Push-to-talk (desktop): the talk key went down or up, or the pill was clicked. The pill records while down;
+   * the main window pauses its own mic. `cancelled`: discard the recording. `bargeIn`: started while Buddy spoke.
+   */
+  | { type: "ptt"; down: boolean; cancelled?: boolean; bargeIn?: boolean };
+
+/** Modifier keys the desktop key helper reports; one of them is the push-to-talk key. */
+export type TalkKeyName = "leftOption" | "rightOption" | "leftCommand" | "rightCommand" | "leftControl" | "rightControl" | "leftShift" | "rightShift" | "fn";
 
 /** Stages a command passes through, in order. */
 export const TRACE_STAGES = ["speech", "rules", "claude", "resolver", "risk", "broker"] as const;
@@ -237,7 +247,9 @@ export type TraceStatus = "ok" | "skip" | "ask" | "confirm" | "block" | "error";
 /** Messages the browser sends to the server. */
 export type ClientMessage =
   | { type: "text"; text: string; source?: "voice" | "text"; bargeIn?: boolean }
-  | { type: "audio"; wavBase64: string; bargeIn?: boolean }
+  | { type: "audio"; wavBase64: string; bargeIn?: boolean; source?: "pill" }
+  /** The pill was clicked to start or stop talking (works like holding the talk key). */
+  | { type: "ptt"; down: boolean }
   | { type: "confirm" }
   | { type: "cancel" }
   | { type: "mic"; on: boolean }
