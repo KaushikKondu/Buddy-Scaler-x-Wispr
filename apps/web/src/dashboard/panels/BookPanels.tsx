@@ -12,6 +12,7 @@ import { EntityText } from "../../ui/EntityText";
 import { Tag, type TagTone } from "../../ui/Tag";
 import { pnlColor } from "../context";
 import { fonts } from "../../theme/tokens";
+import { openFirst } from "../positions-order";
 
 const STATUS: Record<OrderStatus, [string, TagTone]> = {
   COMPLETE: ["Filled", "ok"], OPEN: ["Open", "info"], PARTIAL: ["Partial", "warn"], TRIGGER_PENDING: ["Trigger pending", "accent"],
@@ -53,7 +54,7 @@ export function PositionsPanel({ details }: { details?: boolean }) {
         </TableRow>
       </TableHead>
       <TableBody>
-        {positions.map((p) => {
+        {openFirst(positions).map((p) => {
           const total = p.realised + p.unrealised;
           const [name, meta] = prettySymbol(p.tradingsymbol).split(" · ");
           return (
