@@ -20,7 +20,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DESKTOP_COOKIE } from "../../server/src/local-auth.js";
-import { accountsUrl, desktopOrigin, desktopToken, engineEnv, externalLinkAllowed, kiteHandBack, oneTimeTokenFrom, whisperArgs, whisperUrl } from "./engine-env.js";
+import { accountsUrl, desktopOrigin, desktopToken, engineEnv, externalLinkAllowed, kiteHandBack, oneTimeTokenFrom, whisperArgs, whisperModelFile, whisperUrl } from "./engine-env.js";
 import { startKeyHelper } from "./keys.js";
 import { createPill, resizePill } from "./pill.js";
 
@@ -119,7 +119,7 @@ function webDist(): string {
 /** whisper-server and its model: inside the app bundle when packaged, apps/desktop/vendor (scripts/build-whisper.sh) in development. */
 function whisperFiles() {
   const root = app.isPackaged ? join(process.resourcesPath, "whisper") : join(here, "../vendor/whisper");
-  return { bin: join(root, "bin/whisper-server"), model: join(root, "models/ggml-small-q5_1.bin") };
+  return { bin: join(root, "bin/whisper-server"), model: whisperModelFile(root) };
 }
 
 /** Starts local speech-to-text and waits until it answers. Never throws: without it Buddy runs, typing only. */

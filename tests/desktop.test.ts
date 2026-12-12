@@ -169,3 +169,16 @@ describe("key helper process", () => {
     expect(gaveUp).toBe(0);
   });
 });
+
+import { WHISPER_MODEL, whisperModelFile } from "../apps/desktop/src/engine-env.js";
+
+describe("speech-to-text model", () => {
+  it("is Whisper small (5-bit): large-v3-turbo was about 4x slower on an M2 with no clear accuracy gain", () => {
+    expect(WHISPER_MODEL).toBe("small-q5_1");
+    expect(whisperModelFile("/app/whisper")).toBe("/app/whisper/models/ggml-small-q5_1.bin");
+  });
+  it("the build script downloads the same model", async () => {
+    const sh = (await import("node:fs")).readFileSync(new URL("../apps/desktop/scripts/build-whisper.sh", import.meta.url), "utf8");
+    expect(sh).toMatch(new RegExp(`^MODEL="${WHISPER_MODEL}"$`, "m"));
+  });
+});
