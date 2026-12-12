@@ -104,11 +104,14 @@ describe("floating pill position", () => {
   it("sits bottom-centre, 24 px above the bottom of the work area", () => {
     expect(pillBounds(work, size)).toEqual({ x: 540, y: 25 + 850 - 140 - 24, width: 360, height: 140 });
   });
-  it("keeps where the trader dragged it, if that is still on screen", () => {
-    expect(pillBounds(work, size, { x: 100, y: 200 })).toEqual({ x: 100, y: 200, width: 360, height: 140 });
+  it("top: top-centre, 24 px below the top of the work area", () => {
+    expect(pillBounds(work, size, "top")).toEqual({ x: 540, y: 25 + 24, width: 360, height: 140 });
   });
-  it("comes back to bottom-centre if the saved spot is off screen (monitor unplugged)", () => {
-    expect(pillBounds(work, size, { x: 2500, y: 200 })).toEqual(pillBounds(work, size));
+  it("left: left-centre, 24 px from the left edge", () => {
+    expect(pillBounds(work, size, "left")).toEqual({ x: 24, y: 25 + 355, width: 360, height: 140 });
+  });
+  it("right: right-centre, 24 px from the right edge", () => {
+    expect(pillBounds(work, size, "right")).toEqual({ x: 1440 - 360 - 24, y: 25 + 355, width: 360, height: 140 });
   });
 });
 
@@ -130,6 +133,12 @@ import { resizeAnchored } from "../apps/desktop/src/pill-layout.js";
 describe("pill window follows the pill's size", () => {
   it("grows up and out from the same bottom-centre point", () => {
     expect(resizeAnchored({ x: 640, y: 800, width: 160, height: 44 }, { width: 360, height: 120 })).toEqual({ x: 540, y: 724, width: 360, height: 120 });
+  });
+  it("on the other sides it grows away from its edge, keeping that edge's centre", () => {
+    const cur = { x: 640, y: 100, width: 160, height: 44 }, size = { width: 360, height: 120 };
+    expect(resizeAnchored(cur, size, "top")).toEqual({ x: 540, y: 100, width: 360, height: 120 });
+    expect(resizeAnchored(cur, size, "left")).toEqual({ x: 640, y: 62, width: 360, height: 120 });
+    expect(resizeAnchored(cur, size, "right")).toEqual({ x: 440, y: 62, width: 360, height: 120 });
   });
 });
 

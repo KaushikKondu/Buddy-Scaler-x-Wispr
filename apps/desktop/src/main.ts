@@ -22,7 +22,8 @@ import { join } from "node:path";
 import { DESKTOP_COOKIE } from "../../server/src/local-auth.js";
 import { accountsUrl, desktopOrigin, desktopToken, engineEnv, externalLinkAllowed, kiteHandBack, oneTimeTokenFrom, whisperArgs, whisperModelFile, whisperUrl } from "./engine-env.js";
 import { startKeyHelper } from "./keys.js";
-import { createPill, resizePill } from "./pill.js";
+import { createPill, placePill, resizePill } from "./pill.js";
+import type { PillPosition } from "@buddy/shared";
 
 declare const __BUDDY_ACCOUNTS_URL__: string | undefined; // set by scripts/build.mjs from BUDDY_ACCOUNTS_URL at build time
 
@@ -36,28 +37,24 @@ let pill: BrowserWindow | null = null;
 let keyHelper: { stop(): void } | null = null;
 /** The engine says whether the pill should show (signed in and turned on); applied once the main window is up. */
 let pillWanted = false;
+let pillSide: PillPosition = "bottom";
 let pillOrigin: string | null = null;
 let quitting = false;
 let engineReady = false;
 let pendingOtt: string | null = null;
 
-/** <userData>/config.json: optional { "accountsUrl": "https://…" } to point an installed app at another backend; the pill's position. */
-function fileConfig(): { accountsUrl?: unknown; pill?: { x?: unknown; y?: unknown } } | null {
+/** <userData>/config.json: optional { "accountsUrl": "https://…" } to point an installed app at another backend. */
+function fileConfig(): { accountsUrl?: unknown } | null {
   try { return JSON.parse(readFileSync(join(app.getPath("userData"), "config.json"), "utf8")); } catch { return null; }
 }
-function savePillPosition(p: { x: number; y: number }) {
-  try { writeFileSync(join(app.getPath("userData"), "config.json"), JSON.stringify({ ...(fileConfig() ?? {}), pill: p }, null, 2)); } catch { /* best effort */ }
-}
-function savedPillPosition(): { x: number; y: number } | undefined {
-  const p = fileConfig()?.pill;
-  return p && typeof p.x === "number" && typeof p.y === "number" ? { x: p.x, y: p.y } : undefined;
-}
 
-/** Shows or hides the floating pill to match what the engine wants. */
-function applyPill() {
+/** Shows or hides the floating pill to match what the engine wants, on the side chosen in Settings. */
+function applyPill(moved = false) {
   if (pillWanted && pillOrigin && !pill) {
-    pill = createPill(pillOrigin, savedPillPosition(), savePillPosition);
+    pill = createPill(pillOrigin, pillSide);
     pill.on("closed", () => { pill = null; });
+  } else if (pillWanted && pill && moved) {
+    placePill(pill, pillSide);
   } else if (!pillWanted && pill) {
     pill.destroy();
     pill = null;
@@ -170,8 +167,14 @@ function startEngine(): Promise<number> {
         resolve(m.port);
       }
       if (m?.type === "account-token") saveAccountToken(typeof m.token === "string" ? m.token : null);
-      if (m?.type === "pill") { pillWanted = (m as { show?: boolean }).show === true; applyPill(); }
-      if (m?.type === "pill-size" && pill) resizePill(pill, (m as { width: number }).width, (m as { height: number }).height);
+      if (m?.type === "pill") {
+        const p = m as { show?: boolean; position?: PillPosition };
+        const side = p.position ?? "bottom";
+        const moved = side !== pillSide;
+        pillWanted = p.show === true; pillSide = side;
+        applyPill(moved);
+      }
+      if (m?.type === "pill-size" && pill) resizePill(pill, (m as { width: number }).width, (m as { height: number }).height, pillSide);
       // Only the accounts backend's own pages (Google sign-in) may be opened from the engine.
       if (m?.type === "open-external" && typeof m.url === "string") {
         const base = accounts();

@@ -56,7 +56,7 @@ async function main() {
     // Google sign-in happens in the system browser; the main process opens it (the engine has no shell access).
     openExternal: parent ? (url) => parent.postMessage({ type: "open-external", url }) : undefined,
     // The floating pill is the main process's window; the engine decides when it shows.
-    onPill: parent ? (show) => parent.postMessage({ type: "pill", show }) : undefined,
+    onPill: parent ? (show, position) => parent.postMessage({ type: "pill", show, position }) : undefined,
     onPillSize: parent ? (width, height) => parent.postMessage({ type: "pill-size", width, height }) : undefined,
   });
   await app.listen({ port: cfg.PORT, host: cfg.HOST });

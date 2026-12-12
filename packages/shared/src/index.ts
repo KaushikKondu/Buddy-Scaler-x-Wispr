@@ -239,6 +239,8 @@ export type ServerMessage =
   | { type: "ptt"; down: boolean; cancelled?: boolean; bargeIn?: boolean };
 
 /** Modifier keys the desktop key helper reports; one of them is the push-to-talk key. */
+/** Where the floating pill sits: the centre of that side of the screen. */
+export type PillPosition = "bottom" | "top" | "left" | "right";
 export type TalkKeyName = "leftOption" | "rightOption" | "leftCommand" | "rightCommand" | "leftControl" | "rightControl" | "leftShift" | "rightShift" | "fn";
 
 /** Stages a command passes through, in order. */
@@ -251,7 +253,7 @@ export type ClientMessage =
   | { type: "text"; text: string; source?: "voice" | "text"; bargeIn?: boolean }
   | { type: "audio"; wavBase64: string; bargeIn?: boolean; source?: "pill" }
   /** The pill was clicked to start or stop talking (works like holding the talk key). */
-  | { type: "ptt"; down: boolean }
+  | { type: "ptt"; down: boolean; cancel?: boolean }
   /** The pill's visible size in px, so its window can match it (transparent window areas aren't click-through). */
   | { type: "pillSize"; width: number; height: number }
   | { type: "confirm" }

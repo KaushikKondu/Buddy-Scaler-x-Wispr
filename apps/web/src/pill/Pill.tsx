@@ -1,5 +1,7 @@
 import { useEffect, useReducer, useRef, useState } from "react";
 import Box from "@mui/material/Box";
+import CloseRounded from "@mui/icons-material/CloseRounded";
+import CheckRounded from "@mui/icons-material/CheckRounded";
 import type { ServerMessage } from "@buddy/shared";
 import { role, alphaRole } from "../theme/theme";
 import { fonts, shape } from "../theme/tokens";
@@ -81,7 +83,11 @@ export function Pill() {
   }, []);
 
   const talking = state.phase === "listening";
-  const click = () => ws.current?.send(JSON.stringify({ type: "ptt", down: !talking }));
+  const send = (m: object) => { if (ws.current?.readyState === WebSocket.OPEN) ws.current.send(JSON.stringify(m)); };
+  const click = () => send({ type: "ptt", down: !talking });
+  // While listening: ✕ throws the recording away (nothing reaches Buddy), ✓ sends it now, like letting go of the key.
+  const cancel = () => send({ type: "ptt", down: false, cancel: true });
+  const finish = () => send({ type: "ptt", down: false });
   // No transcript or replies on the pill (only "Working…"): what was heard and Buddy's answers are shown in the
   // main window only. In LIVE mode the
   // outline and the grip are red, so a real order is never placed from the pill unknowingly.
@@ -102,8 +108,27 @@ export function Pill() {
         sx={{ WebkitAppRegion: "drag", cursor: "grab", p: "0.3rem", m: "-0.3rem", flexShrink: 0, display: "flex" }}>
         <Box sx={{ width: "0.6rem", height: "0.6rem", borderRadius: shape.xs, bgcolor: accent }} />
       </Box>
+      {talking && <PillButton label="Cancel: nothing is sent" tone="cancel" onPress={cancel}><CloseRounded sx={{ fontSize: "0.9rem" }} /></PillButton>}
       <Wave phase={state.phase} level={level} />
+      {talking && <PillButton label="Finish and send" tone="send" onPress={finish}><CheckRounded sx={{ fontSize: "0.9rem" }} /></PillButton>}
       {state.phase === "processing" && <Box component="span" sx={{ font: `500 0.75rem ${fonts.mono}`, color: role("onSurfaceVariant"), pr: 0.25 }}>Working…</Box>}
+    </Box>
+  );
+}
+
+/** A small round button on the pill (✕ / ✓). It never starts or stops talking by itself through the pill's own click. */
+function PillButton({ label, tone, onPress, children }: { label: string; tone: "cancel" | "send"; onPress: () => void; children: React.ReactNode }) {
+  return (
+    <Box component="button" type="button" title={label} aria-label={label}
+      onClick={(e: React.MouseEvent) => { e.stopPropagation(); onPress(); }}
+      sx={{
+        width: "1.5rem", height: "1.5rem", flexShrink: 0, display: "grid", placeItems: "center", p: 0, cursor: "pointer",
+        border: "none", borderRadius: shape.full, transition: "background-color 120ms",
+        bgcolor: tone === "send" ? role("primary") : role("surfaceContainerHighest"),
+        color: tone === "send" ? role("onPrimary") : role("onSurfaceVariant"),
+        "&:hover": { bgcolor: tone === "send" ? alphaRole("primary", 85) : alphaRole("onSurface", 16) },
+      }}>
+      {children}
     </Box>
   );
 }
