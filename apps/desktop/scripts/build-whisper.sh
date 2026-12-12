@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the local speech-to-text that ships inside the desktop app (no Docker):
 #   vendor/whisper/bin/whisper-server            whisper.cpp HTTP server, Apple Silicon + Metal (GPU), no external libraries
-#   vendor/whisper/models/ggml-small-q5_1.bin    multilingual "small" model (~190 MB), same one the Docker setup used
+#   vendor/whisper/models/ggml-small-q5_1.bin    multilingual "small" model, 5-bit (~190 MB): WHISPER_MODEL in src/engine-env.ts
 # The engine's WhisperClient talks to it exactly as it did to the Docker container (/inference).
 # Needs: git, a C/C++ compiler (Xcode Command Line Tools) and cmake (on PATH, or CMAKE=/path/to/cmake).
 # Safe to re-run: skips what is already built and verified.
@@ -12,10 +12,11 @@ MODEL="small-q5_1"
 OUT="vendor/whisper"
 SRC="vendor/whisper-src"
 CMAKE="${CMAKE:-cmake}"
-command -v "$CMAKE" >/dev/null || { echo "cmake not found. Install it (brew install cmake) or set CMAKE=/path/to/cmake." >&2; exit 1; }
 mkdir -p "$OUT/bin" "$OUT/models"
 
 if [[ ! -x "$OUT/bin/whisper-server" ]]; then
+  # cmake is only needed to compile the server; changing just the model needs none.
+  command -v "$CMAKE" >/dev/null || { echo "cmake not found. Install it (brew install cmake) or set CMAKE=/path/to/cmake." >&2; exit 1; }
   [[ -d "$SRC/.git" ]] || git clone --quiet --depth 1 --branch "$WHISPER_CPP_REF" https://github.com/ggml-org/whisper.cpp "$SRC"
   # Static (no .dylib to ship), Metal shaders embedded in the binary, generic arm64 CPU flags so it runs on any Apple Silicon Mac.
   "$CMAKE" -S "$SRC" -B "$SRC/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF \
@@ -41,4 +42,6 @@ if [[ ! -f "$MODEL_FILE" ]] || [[ "$(shasum -a 256 "$MODEL_FILE" | cut -d' ' -f1
   [[ "$GOT" == "$EXPECTED" ]] || { rm -f "$MODEL_FILE.part"; echo "Model hash mismatch: got $GOT, expected $EXPECTED" >&2; exit 1; }
   mv "$MODEL_FILE.part" "$MODEL_FILE"
 fi
+# Only the chosen model ships with the app (the whole folder is bundled): drop any other.
+find "$OUT/models" -name 'ggml-*.bin' ! -name "ggml-$MODEL.bin" -delete
 echo "model: $MODEL_FILE ($(du -h "$MODEL_FILE" | cut -f1), sha256 verified)"

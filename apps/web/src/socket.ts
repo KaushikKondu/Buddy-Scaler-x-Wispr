@@ -1,6 +1,6 @@
 import type { ClientMessage, ServerMessage } from "@buddy/shared";
 import { useBuddy } from "./store";
-import { speak } from "./audio";
+import { onPtt, speak } from "./audio";
 
 let ws: WebSocket | null = null;
 let retry = 0;
@@ -54,6 +54,7 @@ function handle(m: ServerMessage) {
     case "orders": s.set({ orders: m.orders }); break;
     case "pnl": s.set({ pnl: { realised: m.realised, unrealised: m.unrealised, total: m.total, margins: m.margins }, lastDataAt: Date.now() }); break;
     case "account": s.set({ account: m.account }); break;
+    case "ptt": onPtt(m.down); break;
     case "health": s.set({ health: m.health, lastHealthAt: Date.now(), ...(m.health.killSwitch !== undefined ? { killSwitch: m.health.killSwitch } : {}) }); break;
     case "risk": s.set({ risk: m.settings, dailyLossUsed: m.dailyLossUsed }); break;
     case "ticks": {

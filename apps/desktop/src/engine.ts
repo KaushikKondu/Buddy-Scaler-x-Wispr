@@ -8,6 +8,7 @@
 import { buildApp } from "../../server/src/app.js";
 import { loadConfig } from "../../server/src/config.js";
 import type { TokenStore } from "../../server/src/account.js";
+import type { TalkKeyName } from "@buddy/shared";
 
 type ParentPort = { postMessage: (m: unknown) => void; on: (ev: "message", cb: (e: { data: unknown }) => void) => void };
 const parent = (process as unknown as { parentPort?: ParentPort }).parentPort;
@@ -48,12 +49,15 @@ async function main() {
   // Inside the app, login is mandatory: never start without an account service (main.ts always passes one).
   if (parent && !cfg.ACCOUNTS_URL) throw new Error("ACCOUNTS_URL missing: the desktop app requires an account service");
   const { token, accountToken } = await receiveToken();
-  const { app, completeGoogle } = await buildApp({
+  const { app, completeGoogle, talk } = await buildApp({
     config: cfg,
     localAuth: { token, origin: `http://${cfg.HOST}:${cfg.PORT}` },
     tokenStore: keychainStore(accountToken),
     // Google sign-in happens in the system browser; the main process opens it (the engine has no shell access).
     openExternal: parent ? (url) => parent.postMessage({ type: "open-external", url }) : undefined,
+    // The floating pill is the main process's window; the engine decides when it shows.
+    onPill: parent ? (show) => parent.postMessage({ type: "pill", show }) : undefined,
+    onPillSize: parent ? (width, height) => parent.postMessage({ type: "pill-size", width, height }) : undefined,
   });
   await app.listen({ port: cfg.PORT, host: cfg.HOST });
   app.log.info(`Buddy engine on http://${cfg.HOST}:${cfg.PORT}`);
@@ -61,8 +65,13 @@ async function main() {
 
   const stop = () => { void app.close().finally(() => process.exit(0)); };
   parent?.on("message", (e) => {
-    const m = e.data as { type?: string; ott?: string };
+    const m = e.data as { type?: string; ott?: string; key?: TalkKeyName; down?: boolean; state?: "granted" | "denied" | "unavailable" };
     if (m?.type === "stop") stop();
+    // Push-to-talk: what the key helper reports, relayed by the main process.
+    if (m?.type === "key" && m.key && typeof m.down === "boolean") talk.keyEvent(m.key, m.down);
+    if (m?.type === "chord") talk.chord();
+    if (m?.type === "keys-gone") talk.helperGone();
+    if (m?.type === "keys-permission" && (m.state === "granted" || m.state === "denied" || m.state === "unavailable")) talk.permission(m.state);
     // Google sign-in finished in the browser, which handed back buddy://auth?ott=… to the main process.
     if (m?.type === "google" && typeof m.ott === "string") {
       completeGoogle(m.ott).catch((err: Error) => app.log.warn({ err: err.message }, "Google sign-in could not be completed"));

@@ -1,8 +1,32 @@
 import type { MicVAD } from "@ricky0123/vad-web";
+import { encodeWav, toBase64 } from "./wav";
 import { bargeInActive, PAUSE, useBuddy } from "./store";
 import { DEMO, send } from "./socket";
 import { attachVoice, buddyWord, detachVoice } from "./voice";
 import { isElectron, recogniserErrorAction, speechRoute } from "./voice-route";
+import { PTT_GUARD_MS, PttGate } from "./ptt";
+
+// The engine needs to know when Buddy is speaking: a push-to-talk hold that starts then is a barge-in.
+useBuddy.subscribe((s, prev) => { if (s.speaking !== prev.speaking) send({ type: "speaking", speaking: s.speaking }); });
+
+// ---------------------------------------------------------------------------
+// Push-to-talk (desktop): the floating pill records while the talk key is held; this window steps aside.
+// ---------------------------------------------------------------------------
+const ptt = new PttGate();
+let pttResume: ReturnType<typeof setTimeout> | undefined;
+
+/** The talk key went down (stop talking, stop listening) or up (listen again shortly after). */
+export function onPtt(down: boolean) {
+  clearTimeout(pttResume);
+  if (down) {
+    ptt.down(Date.now());
+    stopSpeaking();
+    pauseListening();
+    return;
+  }
+  ptt.up(Date.now());
+  pttResume = setTimeout(resumeListening, PTT_GUARD_MS);
+}
 
 // ---------------------------------------------------------------------------
 // Voice output: pick the most natural voice available and speak numbers the way traders say them.
@@ -69,6 +93,7 @@ export function stopSpeaking() {
 export function speak(text: string, force = false) {
   const synth = window.speechSynthesis;
   if (!synth) return;
+  if (!ptt.canSpeak()) return; // the talk key is held: speech would play into the pill's recording (the pill shows replies)
   synth.cancel(); // never queue: the newest reply wins
   const u = new SpeechSynthesisUtterance(speakable(text));
   const voice = chosenVoice();
@@ -105,6 +130,7 @@ export function speak(text: string, force = false) {
 let vad: MicVAD | null = null;
 let stream: MediaStream | null = null;
 let startedWhileSpeaking = false;
+let segment: { start: number } | null = null;
 
 type Rec = { lang: string; continuous: boolean; interimResults: boolean; start(): void; stop(): void; abort(): void;
   onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }> }) => void) | null;
@@ -118,31 +144,12 @@ function pauseListening() {
 }
 function resumeListening() {
   if (!useBuddy.getState().micOn) return;
+  if (!ptt.canResume()) return; // e.g. stopping Buddy's speech at key-down ends it, and its handler resumes the mic
   vad?.start();
   if (rec && recPaused) { recPaused = false; try { rec.start(); } catch { /* already running */ } }
 }
 
-/** Encode 16 kHz mono float samples as a 16-bit PCM WAV file. */
-export function encodeWav(samples: Float32Array, sampleRate = 16000): Uint8Array {
-  const buf = new ArrayBuffer(44 + samples.length * 2);
-  const v = new DataView(buf);
-  const w = (o: number, s: string) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
-  w(0, "RIFF"); v.setUint32(4, 36 + samples.length * 2, true); w(8, "WAVE"); w(12, "fmt ");
-  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, sampleRate, true);
-  v.setUint32(28, sampleRate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, "data");
-  v.setUint32(40, samples.length * 2, true);
-  for (let i = 0; i < samples.length; i++) {
-    const s = Math.max(-1, Math.min(1, samples[i]));
-    v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-  }
-  return new Uint8Array(buf);
-}
-
-function toBase64(bytes: Uint8Array): string {
-  let bin = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(bin);
-}
+export { encodeWav } from "./wav";
 
 function demoMicOn() {
   const s = useBuddy.getState();
@@ -223,6 +230,7 @@ export async function micOn(): Promise<void> {
       minSpeechFrames: 9, // ignore blips shorter than ~300 ms
       preSpeechPadFrames: 10,
       onSpeechStart: () => {
+        segment = ptt.segmentStart(Date.now());
         startedWhileSpeaking = isSpeaking();
         if (!startedWhileSpeaking) useBuddy.getState().set({ uiState: "listening" });
       },
@@ -233,6 +241,9 @@ export async function micOn(): Promise<void> {
       onSpeechEnd: (audio: Float32Array) => {
         const barge = startedWhileSpeaking;
         startedWhileSpeaking = false;
+        const seg = segment;
+        segment = null;
+        if (seg && !ptt.segmentAllowed(seg, Date.now())) return; // said during or right after a hold: the pill has it
         if (audio.length > 16000 * 15) return;
         if ((barge || isSpeaking()) && !bargeInActive()) return; // without barge-in, never transcribe over Buddy
         send({ type: "audio", wavBase64: toBase64(encodeWav(audio)), bargeIn: barge });

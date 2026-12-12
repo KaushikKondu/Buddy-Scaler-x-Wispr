@@ -144,17 +144,19 @@ export class Conversation {
   get isBusy() { return this.busy; }
 
   // ---------- entry point ----------
-  async handle(text: string, opts: { uncertainNumbers?: number[]; bargeIn?: boolean; voice?: boolean; sttMs?: number; stt?: "cloud" | "local" } = {}): Promise<void> {
+  async handle(text: string, opts: { uncertainNumbers?: number[]; bargeIn?: boolean; voice?: boolean; sttMs?: number; stt?: "cloud" | "local"; ptt?: boolean } = {}): Promise<void> {
     this.t0 = this.now() - (opts.sttMs ?? 0);
     this.sttMs = opts.sttMs;
     this.stt = opts.stt;
     try { await this.handleInner(text, opts); } finally { this.t0 = 0; this.sttMs = undefined; this.stt = undefined; }
   }
 
-  private async handleInner(text: string, opts: { uncertainNumbers?: number[]; bargeIn?: boolean; voice?: boolean }): Promise<void> {
+  private async handleInner(text: string, opts: { uncertainNumbers?: number[]; bargeIn?: boolean; voice?: boolean; ptt?: boolean }): Promise<void> {
     this.d.audit("utterance", { text, bargeIn: opts.bargeIn, voice: opts.voice });
     // Buddy's own voice coming back through the mic (laptop speakers) must never be treated as a command.
-    if ((opts.voice || opts.bargeIn) && this.isEcho(text, !!opts.bargeIn)) { this.d.audit("echo_dropped", { text }); this.state("listening"); return; }
+    // Push-to-talk stops Buddy's voice at key-down and keeps it quiet during the hold: what the pill recorded is
+    // the trader, never Buddy's echo (answering "Did you mean A, or B?" repeats Buddy's words on purpose).
+    if ((opts.voice || opts.bargeIn) && !opts.ptt && this.isEcho(text, !!opts.bargeIn)) { this.d.audit("echo_dropped", { text }); this.state("listening"); return; }
     this.remember("trader", text);
     if (this.busy) { this.reply("Still placing your last order. One moment."); return; }
     this.state("processing");
@@ -210,9 +212,17 @@ export class Conversation {
     for (const n of opts.uncertainNumbers ?? []) this.uncertain.add(n);
 
     // 3. Answering a clarification question, correcting the last attempt, or a new command?
+    if (this.draft && this.ask?.slot === "instrument" && this.ask.options?.length && p.confirm === "YES" && !p.instrumentText) {
+      // "yes" to "Did you mean X?" is X; to a choice of several, ask which one.
+      const options = this.ask.options;
+      if (options.length > 1) { this.askUser({ ...this.ask, question: `Which one: ${options.map((o) => o.label).join(", or ")}?` }); return; }
+      p = { ...p, instrumentText: options[0]!.value };
+    }
     if (this.draft && this.ask) {
       const answersAction = this.ask.slot === "action" && (p.action === "BUY" || p.action === "SELL");
-      const isNew = !answersAction && ((p.action && p.action !== "MODIFY" && (p.instrumentText || p.action === "QUERY")) || false);
+      // "5 lot aur add kardo" while Buddy waits for an instrument is a new command about the last one, not a name.
+      const addsMore = this.ask.slot === "instrument" && p.action === "BUY" && !!p.reference && !p.instrumentText;
+      const isNew = !answersAction && ((p.action && p.action !== "MODIFY" && (p.instrumentText || p.action === "QUERY" || addsMore)) || false);
       if (isNew) { this.reset(); this.draft = p; }
       else { p = this.answerSlot(this.ask, p, text); this.ask = null; this.draft = mergeIntent(this.draft, p); }
     } else if (this.last && this.last.outcome !== "placed" && this.isCorrection(p)) {
@@ -269,7 +279,8 @@ export class Conversation {
   private isEcho(text: string, bargeIn: boolean): boolean {
     if (this.now() - this.lastReply.at > 15_000) return false;
     const toks = (t: string) => normalize(t.replace(/['’]/g, "")).tokens;
-    const said = toks(this.lastReply.text);
+    // What Buddy quoted back ("I heard \"…\"") are the trader's words, not Buddy's: saying them again is not echo.
+    const said = toks(this.lastReply.text.replace(/"[^"]*"|“[^”]*”/g, " "));
     const heard = toks(text);
     if (heard.length === 0) return true;
     const near = (w: string) => said.some((s) => s === w || (w.length >= 4 && s.length >= 4 && s.slice(0, 4) === w.slice(0, 4)));
@@ -354,7 +365,11 @@ export class Conversation {
     if (ask.slot !== "instrument" && ask.slot !== "position" && ask.slot !== "action") delete out.instrumentText;
     switch (ask.slot) {
       case "instrument": {
-        const opt = ask.options?.find((o) => t.some((w) => w.length >= 3 && (o.label.toLowerCase().includes(w) || o.value.toLowerCase().includes(w))));
+        // The option matching the most of what was said ("Nippon India ETF Bank BeES" is BANK BEES, not the first
+        // option with "nippon" in it); a tie is no answer, so the question comes again.
+        const score = (o: { label: string; value: string }) => t.filter((w) => w.length >= 3 && (o.label.toLowerCase().includes(w) || o.value.toLowerCase().includes(w))).length;
+        const ranked = (ask.options ?? []).map((o) => ({ o, n: score(o) })).filter((x) => x.n > 0).sort((a, b) => b.n - a.n);
+        const opt = ranked[0] && (!ranked[1] || ranked[1].n < ranked[0].n) ? ranked[0].o : undefined;
         if (opt) out.instrumentText = opt.value;
         else if (!out.instrumentText) out.instrumentText = t.join(" ");
         if (out.unit === undefined && out.quantity !== undefined && out.quantity >= 1000 && out.quantity % 50 === 0 && out.strike === undefined) out.strike = out.quantity;
@@ -445,7 +460,7 @@ export class Conversation {
         }
         return this.orderFlow(d);
       }
-      case "BUY": return this.orderFlow(d);
+      case "BUY": return this.orderFlow(await this.fromContext(d));
       default: this.reset(); this.reply("Sorry, I didn't understand that.", "error");
     }
   }
@@ -782,6 +797,37 @@ export class Conversation {
     return ltp;
   }
 
+  /**
+   * "24500 PE mein 5 lot add kar do", "paanch lot add kardo": fill in the instrument from the last trade.
+   * You named the option (strike and call/put): only its underlying and expiry come from the last trade, and the
+   * order goes through as usual. Nothing named at all: Buddy's guess is the last instrument, read back for "confirm".
+   */
+  private async fromContext(d: ParsedIntent): Promise<ParsedIntent> {
+    if (d.symbol || d.instrumentText) return d;
+    const symbol = this.ctx.symbol ?? await this.lastOrderedSymbol();
+    if (!symbol) return d;
+    const last = this.d.resolver().get(symbol);
+    if (!last) return d;
+    if (d.strike !== undefined || d.optionType) {
+      const lastIsOption = last.instrumentType === "CE" || last.instrumentType === "PE";
+      if (!lastIsOption || d.strike === undefined || !d.optionType) return d; // not enough said: ask, don't guess
+      const out: ParsedIntent = { ...d, instrumentText: last.name, kind: d.kind ?? "OPT" };
+      if (!out.expiryText && last.expiry) out.expiryText = expiryWords(last.expiry); // add to the same position
+      return out;
+    }
+    if (!d.reference) return d;
+    return { ...d, symbol: last.tradingsymbol, fromContext: true };
+  }
+
+  /** The instrument of today's most recent order in the last 10 minutes: Buddy's short memory survives a restart. */
+  private async lastOrderedSymbol(): Promise<string | undefined> {
+    const { orders } = await this.d.snapshot();
+    const recent = orders
+      .filter((o) => o.status !== "REJECTED" && o.status !== "CANCELLED" && this.now() - Date.parse(o.timestamp) < CONTEXT_MS)
+      .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+    return recent[0]?.tradingsymbol;
+  }
+
   private async orderFlow(d: ParsedIntent) {
     const resolver = this.d.resolver();
     if (d.instrumentText && d.strike === undefined && d.unit === undefined && d.quantity !== undefined && d.quantity >= 1000 && d.quantity % 50 === 0 && d.kind !== "EQ" && d.kind !== "ETF") {
@@ -902,12 +948,13 @@ export class Conversation {
       product, value: Math.round(decision.orderValue),
     };
     this.d.send({ type: "orderCard", card });
-    if (d.source === "CLAUDE" && !this.llmConfirmed) {
-      // The AI fallback understood this one, not the rules: read the exact order back and wait for "confirm".
+    if ((d.source === "CLAUDE" || d.fromContext) && !this.llmConfirmed) {
+      // The AI fallback understood this one, not the rules, or Buddy filled in the instrument from the last trade:
+      // read the exact order back and wait for "confirm".
       this.pending = { kind: "order", req, summary, preface, exitOf, expires: this.now() + CONFIRM_WINDOW_MS };
       this.last = { draft: memory, at: this.now(), outcome: "cancelled" };
-      this.trace("risk", "confirm", "AI-parsed order");
-      this.d.audit("confirm_requested", { tag: req.tag, source: "CLAUDE" });
+      this.trace("risk", "confirm", d.fromContext ? "instrument from context" : "AI-parsed order");
+      this.d.audit("confirm_requested", { tag: req.tag, source: d.fromContext ? "CONTEXT" : "CLAUDE" });
       return this.reply(`${preface ? `${preface} ` : ""}${summary} Say confirm to place it.`, "clarification");
     }
     this.last = { draft: memory, at: this.now(), outcome: "placed" };
@@ -1060,4 +1107,10 @@ export class Conversation {
     if (this.pending) { const kind = this.pending.kind; this.dropPending(); this.reset(); this.reply(DROPPED[kind], "completed"); }
     else if (this.draft) { this.reset(); this.reply("Okay, dropped that order.", "completed"); }
   }
+}
+
+/** "2026-12-15" -> "15 dec", the way a trader names an expiry. */
+function expiryWords(iso: string): string {
+  const mon = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"][Number(iso.slice(5, 7)) - 1];
+  return `${Number(iso.slice(8, 10))} ${mon}`;
 }

@@ -1,7 +1,7 @@
 import type { Action, OrderType, ParsedIntent, Product, QueryKind, QtyUnit } from "@buddy/shared";
 import { normalize } from "./normalize.js";
 
-const BUY = new Set(["buy", "kharido", "kharid", "kharidna", "lelo", "lena", "long", "purchase"]);
+const BUY = new Set(["buy", "kharido", "kharid", "kharidna", "lelo", "lena", "long", "purchase", "add"]);
 const SELL = new Set(["sell", "becho", "bech", "bechna", "short"]);
 const EXIT = new Set(["exit", "nikalo", "nikal", "close", "squareoff"]);
 const CANCEL = new Set(["cancel", "hatao", "remove", "delete"]);
@@ -32,7 +32,7 @@ const PRICE_BEFORE = new Set(["limit", "at", "price", "rate", "par"]);
 const FILLERS = new Set([
   "buddy", "hey", "hi", "please", "plz", "ka", "ki", "ke", "ko", "wala", "wali", "wale", "karo", "kar", "kardo", "do", "de", "dena",
   "dijiye", "of", "the", "a", "an", "for", "me", "mera", "meri", "mere", "my", "i", "want", "to", "hai", "hain", "ho", "chahiye",
-  "se", "aur", "and", "in", "mein", "main", "is", "us", "ye", "yeh", "mujhe", "lo", "le", "na", "abhi", "now", "order", "place",
+  "se", "aur", "or", "more", "and", "in", "mein", "main", "is", "us", "ye", "yeh", "mujhe", "lo", "le", "na", "abhi", "now", "order", "place",
   "kitna", "kitne", "hua", "aaj", "today", "how", "much", "what", "whats", "s", "my", "total", "overall", "available", "kya", "batao",
   "tell", "show", "check", "dikhao", "with", "on", "by", "put_order", "trade", "lagao", "laga", "stock", "shares_of", "price", "market",
   "limit", "rate", "at", "par", "pe_at", "sl", "cost", "stop", "loss", "half", "aadha", "aadhi", "all", "poora", "pura", "sab", "ek",
@@ -80,6 +80,8 @@ export function parseCommand(input: string): ParsedIntent {
   else if (has(MODIFY)) action = "MODIFY";
   if (action) intent.action = action;
   if (has(REFERENCE) || t.includes("instead")) intent.reference = true;
+  // "5 lot add kar do": buy more of what you are trading.
+  if (action === "BUY" && t.includes("add")) intent.reference = true;
   if (t.some((w) => ["half", "aadha", "aadhi"].includes(w))) intent.fraction = 0.5;
   if (t.some((w) => ["all", "poora", "pura", "sab"].includes(w)) && action === "EXIT") intent.fraction = 1;
   if (action === "SET_SL" && t.includes("cost")) intent.slToCost = true;

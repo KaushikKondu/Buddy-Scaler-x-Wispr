@@ -91,3 +91,20 @@ export function kiteHandBack(url: string, origin: string): string | null {
   if (state && /^[0-9a-f]{32}$/.test(state)) q.set("state", state);
   return `${origin}/api/kite/callback?${q.toString()}`;
 }
+
+/** System Settings → Privacy & Security → Input Monitoring, where the push-to-talk key helper is allowed. */
+export const INPUT_MONITORING_SETTINGS = "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent";
+
+/** Links the app may hand to the system: https pages, and exactly the Input Monitoring settings pane. */
+export function externalLinkAllowed(url: string): boolean {
+  return url.startsWith("https://") || url === INPUT_MONITORING_SETTINGS;
+}
+
+/**
+ * The local speech-to-text model (whisper.cpp, runs on this Mac only): "small", 5-bit, ~1.4 s per command on an M2.
+ * large-v3-turbo was tried on real commands (12 Dec 2026): ~5.7 s per command with no clear accuracy gain (it split
+ * "24500" into "24, 500" and dropped one-word answers); with a shorter audio window it was fast but misheard badly.
+ * scripts/build-whisper.sh downloads the same one (a test keeps them in step).
+ */
+export const WHISPER_MODEL = "small-q5_1";
+export const whisperModelFile = (whisperRoot: string) => `${whisperRoot}/models/ggml-${WHISPER_MODEL}.bin`;

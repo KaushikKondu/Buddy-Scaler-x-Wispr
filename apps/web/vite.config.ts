@@ -19,5 +19,9 @@ export default defineConfig(({ mode }) => ({
   },
   server: { port: 5173, proxy: { "/api": "http://localhost:3000", "/ws": { target: "ws://localhost:3000", ws: true } } },
   optimizeDeps: { exclude: ["@ricky0123/vad-web", "onnxruntime-web"] },
-  build: { outDir: mode === "demo" ? "dist-demo" : "dist", chunkSizeWarningLimit: 2000, emptyOutDir: true },
+  build: {
+    outDir: mode === "demo" ? "dist-demo" : "dist", chunkSizeWarningLimit: 2000, emptyOutDir: true,
+    // The desktop app's floating pill is a second page; the single-file web demo has no pill.
+    ...(mode === "demo" ? {} : { rollupOptions: { input: { main: p("./index.html"), pill: p("./pill.html") } } }),
+  },
 }));

@@ -41,7 +41,9 @@ export interface ParsedIntent {
   fraction?: number; // "aadha" = 0.5
   allPositions?: boolean; // "square off all", "sab nikal do"
   stopLoss?: boolean; // "cancel the stop loss": the command is about the stop-loss order
-  reference?: boolean; // "it", "that", "isko"
+  reference?: boolean; // "it", "that", "isko", "add" (more of the same)
+  /** The instrument wasn't said: Buddy took the last one from the conversation, so the order is read back for "confirm". */
+  fromContext?: boolean;
   query?: QueryKind;
   confirm?: "YES" | "NO";
   numbers: number[]; // every number seen, for hallucination checks
@@ -53,7 +55,7 @@ export interface ParsedIntent {
 }
 
 /** Bumped with every change; shown in the UI and /api/health so a stale server or page is obvious. */
-export const BUDDY_VERSION = "1.3.3 · 11 Dec 2026";
+export const BUDDY_VERSION = "1.4.0 · 11 Dec 2026";
 
 /**
  * Order defaults, used whenever the trader doesn't say otherwise. Out of the box: intraday, market order,
@@ -181,6 +183,8 @@ export interface HealthStatus {
   ipGuard: "not configured" | "match" | "mismatch" | "unknown";
   /** Kill switch state, so every screen stays in sync when it is set by voice. */
   killSwitch?: boolean;
+  /** Desktop push-to-talk: macOS Input Monitoring permission for the key helper. */
+  keysPermission?: "granted" | "denied" | "unavailable";
   version?: string;
 }
 
@@ -227,7 +231,15 @@ export type ServerMessage =
   /** The signed-in account changed (log in, log out, email verified). */
   | { type: "account"; account: AccountState }
   /** One pipeline stage's outcome for the latest command (drives the Flow diagram). Display only. */
-  | { type: "trace"; stage: TraceStage; status: TraceStatus; detail?: string };
+  | { type: "trace"; stage: TraceStage; status: TraceStatus; detail?: string }
+  /**
+   * Push-to-talk (desktop): the talk key went down or up, or the pill was clicked. The pill records while down;
+   * the main window pauses its own mic. `cancelled`: discard the recording. `bargeIn`: started while Buddy spoke.
+   */
+  | { type: "ptt"; down: boolean; cancelled?: boolean; bargeIn?: boolean };
+
+/** Modifier keys the desktop key helper reports; one of them is the push-to-talk key. */
+export type TalkKeyName = "leftOption" | "rightOption" | "leftCommand" | "rightCommand" | "leftControl" | "rightControl" | "leftShift" | "rightShift" | "fn";
 
 /** Stages a command passes through, in order. */
 export const TRACE_STAGES = ["speech", "rules", "claude", "resolver", "risk", "broker"] as const;
@@ -237,7 +249,11 @@ export type TraceStatus = "ok" | "skip" | "ask" | "confirm" | "block" | "error";
 /** Messages the browser sends to the server. */
 export type ClientMessage =
   | { type: "text"; text: string; source?: "voice" | "text"; bargeIn?: boolean }
-  | { type: "audio"; wavBase64: string; bargeIn?: boolean }
+  | { type: "audio"; wavBase64: string; bargeIn?: boolean; source?: "pill" }
+  /** The pill was clicked to start or stop talking (works like holding the talk key). */
+  | { type: "ptt"; down: boolean }
+  /** The pill's visible size in px, so its window can match it (transparent window areas aren't click-through). */
+  | { type: "pillSize"; width: number; height: number }
   | { type: "confirm" }
   | { type: "cancel" }
   | { type: "mic"; on: boolean }

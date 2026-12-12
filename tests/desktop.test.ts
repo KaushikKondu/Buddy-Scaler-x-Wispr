@@ -81,3 +81,104 @@ describe("Zerodha login hand-back", () => {
     expect(kiteHandBack("https://evil.example/?request_token=<script>", O)).toBeNull();
   });
 });
+
+import { parseKeyLine } from "../apps/desktop/src/keys.js";
+import { pillBounds } from "../apps/desktop/src/pill-layout.js";
+
+describe("push-to-talk key helper protocol", () => {
+  it("reads key, chord and permission lines", () => {
+    expect(parseKeyLine('{"key":"leftOption","down":true}')).toEqual({ kind: "key", key: "leftOption", down: true });
+    expect(parseKeyLine('{"key":"rightCommand","down":false}')).toEqual({ kind: "key", key: "rightCommand", down: false });
+    expect(parseKeyLine('{"chord":true}')).toEqual({ kind: "chord" });
+    expect(parseKeyLine('{"permission":"denied"}')).toEqual({ kind: "permission", state: "denied" });
+    expect(parseKeyLine('{"permission":"granted"}')).toEqual({ kind: "permission", state: "granted" });
+  });
+  it("ignores anything else", () => {
+    for (const l of ["", "not json", '{"key":"capsLock","down":true}', '{"key":"leftOption"}', '{"permission":"maybe"}', "[]", "null"]) expect(parseKeyLine(l), l).toBeNull();
+  });
+});
+
+describe("floating pill position", () => {
+  const work = { x: 0, y: 25, width: 1440, height: 850 };
+  const size = { width: 360, height: 140 };
+  it("sits bottom-centre, 24 px above the bottom of the work area", () => {
+    expect(pillBounds(work, size)).toEqual({ x: 540, y: 25 + 850 - 140 - 24, width: 360, height: 140 });
+  });
+  it("keeps where the trader dragged it, if that is still on screen", () => {
+    expect(pillBounds(work, size, { x: 100, y: 200 })).toEqual({ x: 100, y: 200, width: 360, height: 140 });
+  });
+  it("comes back to bottom-centre if the saved spot is off screen (monitor unplugged)", () => {
+    expect(pillBounds(work, size, { x: 2500, y: 200 })).toEqual(pillBounds(work, size));
+  });
+});
+
+import { externalLinkAllowed, INPUT_MONITORING_SETTINGS } from "../apps/desktop/src/engine-env.js";
+
+describe("links Buddy may open outside the app", () => {
+  it("https pages, and exactly the Input Monitoring settings pane", () => {
+    expect(externalLinkAllowed("https://zerodha.com")).toBe(true);
+    expect(externalLinkAllowed(INPUT_MONITORING_SETTINGS)).toBe(true);
+    expect(INPUT_MONITORING_SETTINGS).toBe("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent");
+  });
+  it("nothing else (other settings panes, file:, http:, custom schemes)", () => {
+    for (const u of ["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility", "file:///etc/passwd", "http://example.com", "buddy://auth?ott=x", "javascript:alert(1)"]) expect(externalLinkAllowed(u), u).toBe(false);
+  });
+});
+
+import { resizeAnchored } from "../apps/desktop/src/pill-layout.js";
+
+describe("pill window follows the pill's size", () => {
+  it("grows up and out from the same bottom-centre point", () => {
+    expect(resizeAnchored({ x: 640, y: 800, width: 160, height: 44 }, { width: 360, height: 120 })).toEqual({ x: 540, y: 724, width: 360, height: 120 });
+  });
+});
+
+import { startKeyHelper } from "../apps/desktop/src/keys.js";
+import { chmodSync, mkdtempSync as mkd, writeFileSync as wf } from "node:fs";
+import { tmpdir as td } from "node:os";
+import { join as pj } from "node:path";
+
+describe("key helper process", () => {
+  const script = (body: string) => { const f = pj(mkd(pj(td(), "buddy-keys-")), "helper.sh"); wf(f, `#!/bin/sh\n${body}\n`); chmodSync(f, 0o755); return f; };
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const until = async (pred: () => boolean, ms = 5000) => { const t = Date.now(); while (!pred() && Date.now() - t < ms) await sleep(10); };
+
+  it("restarts a crashing helper a few times, then gives up and says so (Settings shows 'Not running')", async () => {
+    let gone = 0, gaveUp = 0, lines = 0;
+    const h = startKeyHelper(script('echo \'{"permission":"granted"}\'; exit 1'), () => { lines++; }, () => { gone++; }, { backoffMs: [10, 10], onGiveUp: () => { gaveUp++; } });
+    await until(() => gaveUp > 0);
+    await sleep(50); // nothing more after giving up
+    h.stop();
+    expect({ gone, gaveUp, lines }).toEqual({ gone: 3, gaveUp: 1, lines: 3 });
+  });
+
+  it("a helper that can't start at all (missing, not executable) also ends in 'Not running'", async () => {
+    let gone = 0, gaveUp = 0;
+    const h = startKeyHelper("/nonexistent/buddy-keys", () => undefined, () => { gone++; }, { backoffMs: [10], onGiveUp: () => { gaveUp++; } });
+    await until(() => gaveUp > 0, 1000);
+    h.stop();
+    expect({ gone, gaveUp }).toEqual({ gone: 2, gaveUp: 1 });
+  });
+
+  it("a helper that ran fine for a while gets its retries back", async () => {
+    let gone = 0, gaveUp = 0;
+    const h = startKeyHelper(script("sleep 0.08; exit 1"), () => undefined, () => { gone++; }, { backoffMs: [10], healthyMs: 50, onGiveUp: () => { gaveUp++; } });
+    await until(() => gone >= 3);
+    h.stop();
+    expect(gone).toBeGreaterThanOrEqual(3);
+    expect(gaveUp).toBe(0);
+  });
+});
+
+import { WHISPER_MODEL, whisperModelFile } from "../apps/desktop/src/engine-env.js";
+
+describe("speech-to-text model", () => {
+  it("is Whisper small (5-bit): large-v3-turbo was about 4x slower on an M2 with no clear accuracy gain", () => {
+    expect(WHISPER_MODEL).toBe("small-q5_1");
+    expect(whisperModelFile("/app/whisper")).toBe("/app/whisper/models/ggml-small-q5_1.bin");
+  });
+  it("the build script downloads the same model", async () => {
+    const sh = (await import("node:fs")).readFileSync(new URL("../apps/desktop/scripts/build-whisper.sh", import.meta.url), "utf8");
+    expect(sh).toMatch(new RegExp(`^MODEL="${WHISPER_MODEL}"$`, "m"));
+  });
+});

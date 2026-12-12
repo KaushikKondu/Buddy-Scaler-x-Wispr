@@ -5,10 +5,12 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSyn
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { WebSocket } from "ws";
-import { BUDDY_VERSION, todayPnl, type ClientMessage, type HealthStatus, type Instrument, type Margins, type Order, type Position, type RiskSettings, type ServerMessage, type TradingPrefs } from "@buddy/shared";
+import { BUDDY_VERSION, todayPnl, type ClientMessage, type HealthStatus, type Instrument, type TalkKeyName, type Margins, type Order, type Position, type RiskSettings, type ServerMessage, type TradingPrefs } from "@buddy/shared";
 import { InstrumentResolver } from "@buddy/nlu";
 import { BrokerError, indianMarketOpen, OrderRateLimiter, PaperBroker, rateLimited, type Broker } from "@buddy/broker";
 import { loadConfig, type Config } from "./config.js";
+import { TalkKeyController } from "./talk-key.js";
+import { loadTalkSettings, saveTalkSettings, TALK_KEYS } from "./talk-settings.js";
 import { SecretStore } from "./secrets.js";
 import { DemoMarket } from "./market/demo.js";
 import type { MarketData } from "./market/types.js";
@@ -36,9 +38,21 @@ export interface AppOptions {
   createKite?: typeof createKite;
   /** Kite market-data factory (instrument master + live ticker); tests pass a fake. */
   createKiteMarket?: (kc: ReturnType<typeof createKite>, apiKey: string, accessToken: string) => KiteMarket;
+  /** Desktop app: show or hide the floating pill (signed in and turned on in Settings). */
+  onPill?: (show: boolean) => void;
+  /** Desktop app: the pill's size changed; its window should match (px). */
+  onPillSize?: (width: number, height: number) => void;
 }
 
-export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyInstance; conversation: Conversation; market: () => MarketData; broker: () => Broker; account: AccountLink; completeGoogle: (ott: string) => Promise<void> }> {
+/** What the desktop main process feeds in from the key helper. */
+export interface TalkInput {
+  keyEvent(key: TalkKeyName, down: boolean): void;
+  chord(): void;
+  helperGone(): void;
+  permission(p: "granted" | "denied" | "unavailable"): void;
+}
+
+export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyInstance; conversation: Conversation; market: () => MarketData; broker: () => Broker; account: AccountLink; completeGoogle: (ott: string) => Promise<void>; talk: TalkInput }> {
   const cfg = opts.config ?? loadConfig();
   mkdirSync(cfg.BUDDY_DATA_DIR, { recursive: true });
   const secrets = new SecretStore(cfg.BUDDY_DATA_DIR);
@@ -253,6 +267,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     return {
       server: "ok", whisper: whisperOk ? "ok" : "unavailable", openai: cloudStt.ready ? "ready" : "key not set", kite: kiteState, kiteAccount: kiteAccount ?? undefined, claude: claude.ready ? "ready" : "key not set",
       market: market.source, mode, liveAllowed: cfg.ALLOW_LIVE, ipGuard: (await ipGuard.check()).status, version: BUDDY_VERSION,
+      keysPermission,
     };
   }
 
@@ -441,6 +456,27 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   /** Trading needs a signed-in user when accounts are on. */
   const needsLogin = () => account.enabled && !account.signedIn;
 
+  // ---- push-to-talk (desktop): the key helper's events come in through `talk`, `ptt` goes out to every window ----
+  let keysPermission: HealthStatus["keysPermission"] = "unavailable";
+  const talkSettings = () => loadTalkSettings(cfg.BUDDY_DATA_DIR, account.current?.id);
+  const talkEnabled = () => !needsLogin() && talkSettings().pill;
+  const ptt = new TalkKeyController({ key: () => talkSettings().key, send: (m) => send(m), enabled: talkEnabled });
+  let pillShown: boolean | undefined;
+  /** Shows or hides the pill as sign-in and the setting change; a hold in progress ends if push-to-talk turns off. */
+  const syncPill = () => {
+    const want = talkEnabled();
+    if (want !== pillShown) { pillShown = want; opts.onPill?.(want); }
+    if (!want && ptt.active()) ptt.helperGone();
+  };
+  const talkTimer = setInterval(() => { ptt.tick(); syncPill(); }, 1000);
+  talkTimer.unref?.();
+  const talk: TalkInput = {
+    keyEvent: (key, down) => ptt.keyEvent(key, down),
+    chord: () => ptt.chord(),
+    helperGone: () => ptt.helperGone(),
+    permission: (p) => { keysPermission = p; if (p !== "granted") ptt.helperGone(); },
+  };
+
   // Prices go to the screen from the in-memory tick cache (no broker call). The portfolio itself reloads every
   // 2 s for paper trading (in memory) but only every 15 s against Kite: there, websocket order updates and
   // Buddy's own orders trigger the reloads, like the desktop app, which keeps API calls free for orders.
@@ -459,7 +495,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   const ipTimer = setInterval(() => { if (mode === "LIVE") void ipGuard.check(true); }, 30_000);
   const healthTimer = setInterval(async () => { whisperOk = await whisper.healthy(); send({ type: "health", health: await health() }); }, 10000);
   if (opts.whisperHealth === undefined) void whisper.healthy().then((ok) => { whisperOk = ok; });
-  app.addHook("onClose", async () => { clearTimeout(kiteExpiryTimer); clearInterval(tickTimer); clearInterval(healthTimer); clearInterval(ipTimer); clearInterval(auditTimer); clearTimeout(paperTimer); clearTimeout(resumeTimer); clearInterval(voicePruneTimer); closed = true; await account.flushAudit(); kiteMarket?.stop(); demo.stop(); });
+  app.addHook("onClose", async () => { clearTimeout(kiteExpiryTimer); clearInterval(tickTimer); clearInterval(healthTimer); clearInterval(ipTimer); clearInterval(auditTimer); clearTimeout(paperTimer); clearTimeout(resumeTimer); clearInterval(voicePruneTimer); clearInterval(talkTimer); closed = true; await account.flushAudit(); kiteMarket?.stop(); demo.stop(); });
 
   // ---- routes ----
   // Only Buddy's own window may drive it: browsers let any website call localhost and open websockets to it,
@@ -691,6 +727,10 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
             break;
           case "audio": {
             if (needsLogin()) { send({ type: "reply", text: "Please log in to Buddy first.", speak: false }); break; }
+            // Push-to-talk: the pill's recording counts only right after a normal release; while the talk key is
+            // (or was just) held, the main window's own mic is ignored, so one command never becomes two orders.
+            const fromPill = msg.source === "pill";
+            if (fromPill ? !ptt.takePillAudio() : ptt.blocksOtherAudio()) { audit("audio_dropped_ptt", { source: msg.source ?? "main" }); break; }
             send({ type: "state", state: "processing" });
             const wav = Buffer.from(msg.wavBase64, "base64");
             if (wav.length > 2_000_000) break;
@@ -700,7 +740,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
             const tr = cloudTr ?? (await whisper.transcribe(wav));
             const sttMs = Date.now() - t0;
             const stt = cloudTr ? "cloud" as const : "local" as const;
-            audit("stt", { engine: stt, ms: sttMs, bytes: wav.length, audio: saveVoice(wav), heard: tr.ok ? tr.text : null, reason: tr.ok ? undefined : tr.reason });
+            audit("stt", { engine: stt, ms: sttMs, bytes: wav.length, audio: saveVoice(wav), heard: tr.ok ? tr.text : null, reason: tr.ok ? undefined : tr.reason, source: msg.source });
             if (!tr.ok) {
               send({ type: "trace", stage: "speech", status: tr.reason === "unavailable" ? "error" : "skip", detail: tr.reason ?? "rejected" });
               if (tr.reason === "unavailable") send({ type: "reply", text: "Speech recognition is unavailable. Please use text input.", speak: false });
@@ -709,11 +749,18 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
               break;
             }
             send({ type: "transcript", text: tr.text, source: "voice" });
-            await conversation.handle(tr.text, { uncertainNumbers: tr.uncertainNumbers, bargeIn: msg.bargeIn, voice: true, sttMs, stt });
+            await conversation.handle(tr.text, { uncertainNumbers: tr.uncertainNumbers, bargeIn: msg.bargeIn || (fromPill && ptt.bargeIn()), voice: true, sttMs, stt, ptt: fromPill });
             break;
           }
           case "confirm": await conversation.confirmButton(); break;
           case "cancel": conversation.cancelButton(); break;
+          case "ptt": ptt.click(!!msg.down); break;
+          case "pillSize": {
+            const clamp = (n: unknown, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.ceil(Number(n) || 0)));
+            opts.onPillSize?.(clamp(msg.width, 24, 480), clamp(msg.height, 24, 240));
+            break;
+          }
+          case "speaking": ptt.setSpeaking(!!msg.speaking); break;
           case "mic": if (!msg.on) { conversation.micOff(); send({ type: "state", state: "idle" }); } else send({ type: "state", state: "listening" }); break;
         }
       } catch (e) {
@@ -734,5 +781,19 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     app.get("/", async (_r, reply) => reply.type("text/html").send("<h1>Buddy</h1><p>Web UI not built. Run <code>pnpm build</code>.</p>"));
   }
 
-  return { app, conversation, market: () => market, broker, account, completeGoogle };
+  // Push-to-talk settings (per user on this Mac): pill on/off and the talk key.
+  app.get("/api/talk", async () => ({ ...talkSettings(), permission: keysPermission }));
+  app.post<{ Body: { pill?: unknown; key?: unknown } }>("/api/talk", async (req, reply) => {
+    const cur = talkSettings();
+    const { pill, key } = req.body ?? {};
+    if (pill !== undefined && typeof pill !== "boolean") return reply.code(400).send({ error: "pill must be true or false" });
+    if (key !== undefined && !TALK_KEYS.includes(key as TalkKeyName)) return reply.code(400).send({ error: "Unknown talk key" });
+    const next = { pill: pill ?? cur.pill, key: (key as TalkKeyName | undefined) ?? cur.key };
+    saveTalkSettings(cfg.BUDDY_DATA_DIR, account.current?.id, next);
+    syncPill();
+    return { ...next, permission: keysPermission };
+  });
+  syncPill();
+
+  return { app, conversation, market: () => market, broker, account, completeGoogle, talk };
 }

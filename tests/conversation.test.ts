@@ -376,3 +376,103 @@ describe("fixes from the live session of 10 Dec", () => {
     expect(await say("2")).toMatch(/Bought 150 NIFTY 24000 CE/);
   });
 });
+
+describe("follow-ups use the trade you were just talking about", () => {
+  it("'24500 PE mein 5 lot add kar do' after a NIFTY trade: you named the option, so it goes straight through", async () => {
+    expect(await say("Nifty ka 24500 PE ke 1 lot le lo")).toMatch(/Bought 75 NIFTY 24500 PE/);
+    expect(await say("24500 PE mein 5 lot add kar do")).toMatch(/^Done\. Bought 375 NIFTY 24500 PE/);
+  });
+
+  it("the same with speech-to-text slips: '24500 put, 5 slot, add kardo'", async () => {
+    await say("Nifty ka 24500 PE ke 1 lot le lo");
+    expect(await say("24500 put, 5 slot, add kardo.")).toMatch(/^Done\. Bought 375 NIFTY 24500 PE/);
+  });
+
+  it("adds to the same expiry as the last trade, not just the nearest", async () => {
+    const expiries = ctx.conversation["d"].resolver().expiries("NIFTY", "OPT");
+    const second = expiries[1]!;
+    const day = Number(second.slice(8, 10));
+    const mon = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"][Number(second.slice(5, 7)) - 1];
+    expect(await say(`buy nifty 24500 put ${day} ${mon} expiry 1 lot`)).toMatch(/Bought 75 NIFTY 24500 PE/);
+    await say("24500 PE mein 2 lot add kar do");
+    const syms: string[] = (await state()).positions.map((p: { tradingsymbol: string }) => p.tradingsymbol);
+    expect(new Set(syms).size).toBe(1);
+    expect(ctx.conversation["d"].resolver().get(syms[0]!)?.expiry).toBe(second);
+  });
+
+  it("'paanch lot add kardo' names no instrument: Buddy reads back its guess and waits for confirm", async () => {
+    await say("Nifty ka 24500 PE ke 1 lot le lo");
+    const r = await say("paanch lot add kardo");
+    expect(r).toMatch(/Buying 5 lots \(375 quantity\) of NIFTY 24500 PE.*Say confirm to place it/);
+    expect((await state()).orders).toHaveLength(1);
+    expect(await say("confirm")).toMatch(/Bought 375 NIFTY 24500 PE/);
+  });
+
+  it("'patch lot, add kardo' is heard as paanch lot", async () => {
+    await say("Nifty ka 24500 PE ke 1 lot le lo");
+    expect(await say("patch lot, add kardo")).toMatch(/5 lots \(375 quantity\) of NIFTY 24500 PE.*Say confirm/);
+  });
+
+  it("with no earlier trade, 'add' asks for the instrument instead of guessing (never 'Adani')", async () => {
+    const r = await say("5 lot add kardo");
+    expect(r).toMatch(/Which instrument/);
+    expect(r).not.toMatch(/ADANI/);
+  });
+});
+
+describe("answers to Buddy's own questions", () => {
+  it("the exact company name resolves without a 'Did you mean'", async () => {
+    expect(await say("Buy 30 shares of state bank of india")).toMatch(/^Done\. Bought 30 SBIN/);
+  });
+
+  it("'yes' to a single 'Did you mean X?' picks X", async () => {
+    expect(await say("buy 5 shares of hdfc bnk")).toMatch(/Did you mean HDFC BANK\?$/);
+    expect(await say("yes, correct, confirmed")).toMatch(/Bought 5 HDFCBANK/);
+  });
+
+  it("naming one of the choices picks the one that matches best, not the first that shares a word", async () => {
+    expect(await say("buy 10 shares of nippon")).toMatch(/Did you mean NIPPON INDIA ETF NIFTY BEES, or NIPPON INDIA ETF BANK BEES/);
+    expect(await say("Nippon India ETF Bank BeES")).toMatch(/Bought 10 BANKBEES/);
+  });
+
+  it("'yes' to a choice of several asks which one instead of searching for 'yes'", async () => {
+    const r = await say("buy 10 shares of nippon");
+    expect(r).toMatch(/Did you mean .*, or /);
+    expect(await say("yes")).toMatch(/Which one/);
+  });
+
+  it("repeating your command after Buddy quoted it back is not echo (main window mic)", async () => {
+    await ctx.conversation.handle("my 10 shares of tyrewala", { voice: true }); // Buddy: Sorry … I heard "my 10 shares of tyrewala" … buy or sell
+    await ctx.conversation.handle("buy 10 shares of reliance", { voice: true });
+    expect((await state()).positions[0]).toMatchObject({ tradingsymbol: "RELIANCE", quantity: 10 });
+  });
+});
+
+describe("follow-ups, as said in the 12 Dec afternoon session", () => {
+  const forget = () => { ctx.conversation["ctx"] = { at: 0 }; }; // what a restart of Buddy does to its short memory
+
+  it("'Square of all the positions' squares off (speech-to-text wrote 'of')", async () => {
+    await say("buy nifty 24500 put 5 lots");
+    expect(await say("Square of All the positions")).toMatch(/Squaring off 1 position/);
+  });
+
+  it("after a restart, '24500 call' still means NIFTY: today's last order says so", async () => {
+    await say("buy nifty 24500 put 5 lots");
+    await say("Sare position square off karo.");
+    forget();
+    expect(await say("buy 10 lots of 24500 call")).toMatch(/^Done\. Bought 750 NIFTY 24500 CE/);
+  });
+
+  it("'5 lot add or kardo' (aur heard as 'or'): reads back the last instrument, no Adani or Tata", async () => {
+    expect(await say("buy 10 lots of nifty 24500 call")).toMatch(/Bought 750 NIFTY 24500 CE/);
+    const r = await say("5 lot add or kardo.");
+    expect(r).toMatch(/5 lots \(375 quantity\) of NIFTY 24500 CE.*Say confirm/);
+    expect(r).not.toMatch(/ADANI|TATA/);
+  });
+
+  it("'5 lot aur add kardo' said while Buddy waits for an instrument is a new command, not a name", async () => {
+    expect(await say("buy 10 lots of nifty 24500 call")).toMatch(/Bought 750 NIFTY 24500 CE/);
+    expect(await say("buy 5 lots of tyrewala")).toMatch(/Which instrument|couldn't find/);
+    expect(await say("5 lot aur add kardo.")).toMatch(/5 lots \(375 quantity\) of NIFTY 24500 CE.*Say confirm/);
+  });
+});

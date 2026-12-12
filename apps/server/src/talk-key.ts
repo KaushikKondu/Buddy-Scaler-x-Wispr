@@ -1,0 +1,69 @@
+import type { ServerMessage, TalkKeyName } from "@buddy/shared";
+
+/** A hold shorter than this is an accidental tap: cancelled. */
+export const MIN_HOLD_MS = 250;
+/** A hold (or click-started recording) longer than this is a stuck key or a forgotten click: cancelled. */
+export const MAX_HOLD_MS = 30_000;
+/** After a hold, the main window's own mic may still deliver the same speech: dropped for this long. */
+export const GUARD_MS = 1_500;
+/** The pill's recording arrives shortly after the release; later than this it isn't for this hold. */
+export const PILL_AUDIO_MS = 5_000;
+
+type Hold = { startedAt: number; bargeIn: boolean };
+
+/**
+ * Push-to-talk state for the desktop app, kept in the engine. The key helper reports modifier keys; only a hold of
+ * the chosen talk key on its own is push-to-talk. Anything else during the hold (another modifier, any other key,
+ * the helper going away, a hold too short or too long) cancels it, and a cancelled hold's audio is refused.
+ */
+export class TalkKeyController {
+  private hold: Hold | null = null;
+  private endedAt = -Infinity;
+  private lastOk = false;
+  private lastBargeIn = false;
+  private speaking = false;
+  private readonly now: () => number;
+
+  constructor(private o: { key: () => TalkKeyName; send: (m: ServerMessage) => void; now?: () => number; enabled?: () => boolean }) {
+    this.now = o.now ?? Date.now;
+  }
+
+  keyEvent(key: TalkKeyName, down: boolean) {
+    if (key === this.o.key()) { down ? this.start() : this.finish(); return; }
+    if (down && this.hold) this.cancel(); // a chord: the talk key isn't held alone
+  }
+  chord() { if (this.hold) this.cancel(); }
+  click(down: boolean) { down ? this.start() : this.finish(); }
+  helperGone() { if (this.hold) this.cancel(); }
+  setSpeaking(speaking: boolean) { this.speaking = speaking; }
+  tick() { if (this.hold && this.now() - this.hold.startedAt > MAX_HOLD_MS) this.cancel(); }
+
+  active() { return this.hold !== null; }
+  blocksOtherAudio() { return this.hold !== null || this.now() - this.endedAt < GUARD_MS; }
+  acceptsPillAudio() { return this.hold === null && this.lastOk && this.now() - this.endedAt < PILL_AUDIO_MS; }
+  /** Accepts the pill's recording for the last hold once: a second copy (resend, second pill page) is refused. */
+  takePillAudio() { const ok = this.acceptsPillAudio(); this.lastOk = false; return ok; }
+  bargeIn() { return this.lastBargeIn; }
+
+  private start() {
+    if (this.hold || (this.o.enabled && !this.o.enabled())) return;
+    this.hold = { startedAt: this.now(), bargeIn: this.speaking };
+    this.lastBargeIn = this.speaking;
+    this.o.send(this.speaking ? { type: "ptt", down: true, bargeIn: true } : { type: "ptt", down: true });
+  }
+  private finish() {
+    if (!this.hold) return;
+    if (this.now() - this.hold.startedAt < MIN_HOLD_MS) { this.cancel(); return; }
+    this.end(true);
+    this.o.send({ type: "ptt", down: false });
+  }
+  private cancel() {
+    this.end(false);
+    this.o.send({ type: "ptt", down: false, cancelled: true });
+  }
+  private end(ok: boolean) {
+    this.hold = null;
+    this.endedAt = this.now();
+    this.lastOk = ok;
+  }
+}

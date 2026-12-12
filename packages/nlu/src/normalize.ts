@@ -9,6 +9,7 @@ const MISHEARINGS: Array<[RegExp, string]> = [
   [/\blaut\b/g, "lot"],
   [/\blots?s\b/g, "lots"],
   [/\b(shlots?|slots?|lote|lotes)\b/g, "lots"], // "paan shlot" = five lots
+  [/\bpatch (?=lots?\b)/g, "paanch "], // "patch lot" = paanch lot
   [/\bkharidlo\b/g, "kharid lo"],
   [/\bbechdo\b/g, "becho"],
   [/\b(put|call)(ke|ka)\b/g, "$1 $2"], // "84400 putke" = "84400 put ke"
@@ -22,6 +23,7 @@ const MISHEARINGS: Array<[RegExp, string]> = [
   [/\bnifty fifty\b/g, "nifty"],
   [/\bnifty 50\b/g, "nifty"],
   [/\bstop ?loss\b/g, "sl"],
+  [/\bsquare of\b/g, "square off"], // "Square of all the positions"
   [/\bsquare ?off\b/g, "exit"],
   [/\bsell off\b/g, "exit"],
   [/\bsell (it|that|this|them|everything|all) off\b/g, "exit $1"],

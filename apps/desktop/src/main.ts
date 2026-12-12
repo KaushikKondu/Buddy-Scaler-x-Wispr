@@ -20,7 +20,9 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DESKTOP_COOKIE } from "../../server/src/local-auth.js";
-import { accountsUrl, desktopOrigin, desktopToken, engineEnv, kiteHandBack, oneTimeTokenFrom, whisperArgs, whisperUrl } from "./engine-env.js";
+import { accountsUrl, desktopOrigin, desktopToken, engineEnv, externalLinkAllowed, kiteHandBack, oneTimeTokenFrom, whisperArgs, whisperModelFile, whisperUrl } from "./engine-env.js";
+import { startKeyHelper } from "./keys.js";
+import { createPill, resizePill } from "./pill.js";
 
 declare const __BUDDY_ACCOUNTS_URL__: string | undefined; // set by scripts/build.mjs from BUDDY_ACCOUNTS_URL at build time
 
@@ -30,13 +32,60 @@ const token = desktopToken(process.env, () => randomBytes(32).toString("hex"));
 let engine: UtilityProcess | null = null;
 let whisper: ChildProcess | null = null;
 let win: BrowserWindow | null = null;
+let pill: BrowserWindow | null = null;
+let keyHelper: { stop(): void } | null = null;
+/** The engine says whether the pill should show (signed in and turned on); applied once the main window is up. */
+let pillWanted = false;
+let pillOrigin: string | null = null;
 let quitting = false;
 let engineReady = false;
 let pendingOtt: string | null = null;
 
-/** <userData>/config.json: optional { "accountsUrl": "https://…" } to point an installed app at another backend. */
-function fileConfig(): { accountsUrl?: unknown } | null {
+/** <userData>/config.json: optional { "accountsUrl": "https://…" } to point an installed app at another backend; the pill's position. */
+function fileConfig(): { accountsUrl?: unknown; pill?: { x?: unknown; y?: unknown } } | null {
   try { return JSON.parse(readFileSync(join(app.getPath("userData"), "config.json"), "utf8")); } catch { return null; }
+}
+function savePillPosition(p: { x: number; y: number }) {
+  try { writeFileSync(join(app.getPath("userData"), "config.json"), JSON.stringify({ ...(fileConfig() ?? {}), pill: p }, null, 2)); } catch { /* best effort */ }
+}
+function savedPillPosition(): { x: number; y: number } | undefined {
+  const p = fileConfig()?.pill;
+  return p && typeof p.x === "number" && typeof p.y === "number" ? { x: p.x, y: p.y } : undefined;
+}
+
+/** Shows or hides the floating pill to match what the engine wants. */
+function applyPill() {
+  if (pillWanted && pillOrigin && !pill) {
+    pill = createPill(pillOrigin, savedPillPosition(), savePillPosition);
+    pill.on("closed", () => { pill = null; });
+  } else if (!pillWanted && pill) {
+    pill.destroy();
+    pill = null;
+  }
+}
+
+/** The push-to-talk key helper: inside the app bundle when packaged, apps/desktop/vendor/keys in development. */
+function keyHelperBin(): string {
+  return app.isPackaged ? join(process.resourcesPath, "keys/buddy-keys") : join(here, "../vendor/keys/buddy-keys");
+}
+
+/** Starts the key helper and forwards what it reports to the engine. Without it Buddy runs, without the talk key. */
+function startKeys() {
+  const bin = keyHelperBin();
+  if (!existsSync(bin)) {
+    console.warn(`[buddy] Push-to-talk key helper not found (${bin}). Run npm run keys --prefix apps/desktop. The talk key is off.`);
+    return;
+  }
+  keyHelper = startKeyHelper(bin, (e) => {
+    if (e.kind === "key") engine?.postMessage({ type: "key", key: e.key, down: e.down });
+    else if (e.kind === "chord") engine?.postMessage({ type: "chord" });
+    else engine?.postMessage({ type: "keys-permission", state: e.state });
+  }, () => engine?.postMessage({ type: "keys-gone" }), {
+    onGiveUp: () => {
+      console.warn("[buddy] The push-to-talk key helper keeps stopping; the talk key is off until Buddy restarts.");
+      engine?.postMessage({ type: "keys-permission", state: "unavailable" });
+    },
+  });
 }
 const accounts = () => accountsUrl(process.env, fileConfig(), typeof __BUDDY_ACCOUNTS_URL__ === "string" ? __BUDDY_ACCOUNTS_URL__ : undefined);
 
@@ -70,7 +119,7 @@ function webDist(): string {
 /** whisper-server and its model: inside the app bundle when packaged, apps/desktop/vendor (scripts/build-whisper.sh) in development. */
 function whisperFiles() {
   const root = app.isPackaged ? join(process.resourcesPath, "whisper") : join(here, "../vendor/whisper");
-  return { bin: join(root, "bin/whisper-server"), model: join(root, "models/ggml-small-q5_1.bin") };
+  return { bin: join(root, "bin/whisper-server"), model: whisperModelFile(root) };
 }
 
 /** Starts local speech-to-text and waits until it answers. Never throws: without it Buddy runs, typing only. */
@@ -121,6 +170,8 @@ function startEngine(): Promise<number> {
         resolve(m.port);
       }
       if (m?.type === "account-token") saveAccountToken(typeof m.token === "string" ? m.token : null);
+      if (m?.type === "pill") { pillWanted = (m as { show?: boolean }).show === true; applyPill(); }
+      if (m?.type === "pill-size" && pill) resizePill(pill, (m as { width: number }).width, (m as { height: number }).height);
       // Only the accounts backend's own pages (Google sign-in) may be opened from the engine.
       if (m?.type === "open-external" && typeof m.url === "string") {
         const base = accounts();
@@ -165,7 +216,7 @@ async function createWindow(origin: string) {
         webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true },
       } };
     }
-    if (url.startsWith("https://")) void shell.openExternal(url);
+    if (externalLinkAllowed(url)) void shell.openExternal(url);
     return { action: "deny" };
   });
   win.webContents.on("did-create-window", (child) => {
@@ -197,11 +248,14 @@ async function createWindow(origin: string) {
     e.preventDefault();
     if (u.protocol === "https:") void shell.openExternal(url);
   });
-  win.on("closed", () => { win = null; });
+  // Closing the main window quits Buddy, pill included (the pill is a window too, so window-all-closed won't fire).
+  win.on("closed", () => { win = null; app.quit(); });
   // The secret goes on as a cookie before the page loads. HttpOnly: page scripts can't read it.
   // SameSite=Lax (not Strict) so it is still sent when the Zerodha login redirects back to /api/kite/callback.
   await session.defaultSession.cookies.set({ url: origin, name: DESKTOP_COOKIE, value: token, httpOnly: true, sameSite: "lax" });
   await win.loadURL(`${origin}/`);
+  pillOrigin = origin; // the cookie is set: the pill page can connect too
+  applyPill();
 }
 
 /** Asks the engine to close cleanly; resolves when it has exited (force-killed after 2 s). */
@@ -235,6 +289,7 @@ else {
       const origin = desktopOrigin(port);
       lockPermissions(origin);
       await createWindow(origin);
+      startKeys();
       app.on("activate", () => { if (!win) void createWindow(origin); });
     } catch (err) {
       dialog.showErrorBox("Buddy could not start", (err as Error).message);
@@ -248,6 +303,7 @@ else {
     quitting = true;
     if (stopped) return;
     e.preventDefault();
+    keyHelper?.stop();
     void Promise.all([stopEngine(), stopWhisper()]).finally(() => { stopped = true; app.quit(); });
   });
 }
