@@ -1,4 +1,4 @@
-import { displayName, prettySymbol, type Instrument, type Margins, type Order, type OrderCard, type OrderRequest, type ParsedIntent, type Position, type RiskSettings, type ServerMessage, type Timing, type TraceStage, type TraceStatus, type TradingPrefs, type UiState } from "@buddy/shared";
+import { displayName, prettySymbol, todayPnl, type Instrument, type Margins, type Order, type OrderCard, type OrderRequest, type ParsedIntent, type Position, type RiskSettings, type ServerMessage, type Timing, type TraceStage, type TraceStatus, type TradingPrefs, type UiState } from "@buddy/shared";
 import { mergeIntent, normalize, parseCommand, type InstrumentResolver, type Resolution } from "@buddy/nlu";
 import { evaluateRisk, roundToTick } from "@buddy/risk";
 import { BrokerError, type Broker } from "@buddy/broker";
@@ -36,7 +36,7 @@ type Ask = { slot: string; question: string; options?: Array<{ label: string; va
 // cancel / modify / square-off-all ("intent"), which is re-run once confirmed.
 type Pending =
   | { kind: "risk"; settings: RiskSettings; expires: number; say: string }
-  | { kind: "order"; req: OrderRequest; summary: string; preface?: string; expires: number }
+  | { kind: "order"; req: OrderRequest; summary: string; preface?: string; exitOf?: number; expires: number }
   | { kind: "intent"; draft: ParsedIntent; expires: number };
 const DROPPED: Record<Pending["kind"], string> = {
   risk: "Okay, your limits are unchanged.",
@@ -431,7 +431,7 @@ export class Conversation {
     }
     switch (d.action) {
       case "QUERY": return this.answerQuery(d);
-      case "CANCEL": return this.cancelFlow();
+      case "CANCEL": return this.cancelFlow(d);
       case "SET_SL": return this.stopLossFlow(d);
       case "EXIT": return d.allPositions ? this.exitAll() : this.exitFlow(d);
       case "MODIFY": return this.modifyFlow(d);
@@ -480,21 +480,42 @@ export class Conversation {
         return this.reply(open.length ? `You have ${open.length} open order${open.length > 1 ? "s" : ""}.` : "You have no open orders.", "completed");
       }
       default: {
-        const total = realised + unrealised;
-        return this.reply(`Today's P&L is ${total >= 0 ? "plus" : "minus"} ${inr(Math.abs(total))}: realised ${inr(realised)}, unrealised ${inr(unrealised)}.`, "completed");
+        const total = todayPnl(positions);
+        // Live positions carried overnight count today from yesterday's close, so the split may not add up: then say the total only.
+        const split = Math.abs(realised + unrealised - total) < 1 ? `: realised ${inr(realised)}, unrealised ${inr(unrealised)}` : "";
+        return this.reply(`Today's P&L is ${total >= 0 ? "plus" : "minus"} ${inr(Math.abs(total))}${split}.`, "completed");
       }
     }
   }
 
-  private async cancelFlow() {
+  /**
+   * Cancels an open order. "Cancel the stop loss" looks only at stop-loss orders. Picks, in order: the instrument
+   * named ("cancel the sensex stop loss"), the order just talked about, the only one open; otherwise asks which.
+   */
+  private async cancelFlow(d?: ParsedIntent) {
     const b = this.d.broker();
-    const open = (await this.d.snapshot()).orders.filter((o) => OPEN_STATES.includes(o.status));
-    const target = open.find((o) => o.id === this.ctx.orderId) ?? (open.length === 1 ? open[0] : undefined);
+    const sl = !!d?.stopLoss;
+    let open = (await b.orders()).filter((o) => OPEN_STATES.includes(o.status) && (!sl || o.orderType === "SL-M" || o.orderType === "SL"));
+    const named = d?.instrumentText?.split(" ").find((w) => w.length >= 3)?.toUpperCase();
+    if (named) { const m = open.filter((o) => o.tradingsymbol.startsWith(named)); if (m.length) open = m; }
+    const target = (open.length === 1 ? open[0] : undefined)
+      ?? open.find((o) => o.id === this.ctx.orderId)
+      ?? (sl && this.ctx.symbol ? open.find((o) => o.tradingsymbol === this.ctx.symbol) : undefined);
     this.reset();
-    if (!target) { this.reply(open.length ? "Which order should I cancel? You have more than one open." : "There is no open order to cancel.", open.length ? "clarification" : "completed"); return; }
-    const o = await b.cancelOrder(target.id);
+    const what = sl ? "stop loss" : "order";
+    if (!target) {
+      if (!open.length) { this.reply(`There is no open ${what} to cancel.`, "completed"); return; }
+      this.reply(`Which ${what} should I cancel: ${open.map((o) => this.nameOf(o.tradingsymbol)).join(", or ")}?`, "clarification"); return;
+    }
+    let o: Order;
+    try { o = await b.cancelOrder(target.id); }
+    catch (e) { this.reply(`I couldn't cancel the ${what} on ${this.nameOf(target.tradingsymbol)}: ${(e as Error).message} Check your open orders.`, "error"); return; }
     void this.d.refresh().catch(() => undefined);
-    this.reply(o.status === "CANCELLED" ? `Cancelled your ${o.tradingsymbol} order.` : `The order is ${o.status.toLowerCase()} and could not be cancelled.`, "completed");
+    this.d.audit("order_cancelled", { id: target.id, symbol: target.tradingsymbol, orderType: target.orderType, triggerPrice: target.triggerPrice });
+    // A broker that accepted the cancel may still report the order as open for a moment; only a fill is final.
+    const done = o.status !== "COMPLETE";
+    const name = this.nameOf(target.tradingsymbol);
+    this.reply(done ? (target.orderType === "SL-M" || target.orderType === "SL" ? `Cancelled your stop loss on ${name}.` : `Cancelled your ${name} order.`) : `The order on ${name} already filled, so it could not be cancelled.`, "completed");
   }
 
   /** Finds the position a command refers to: by spoken instrument, by context, or the only open one. */
@@ -541,7 +562,59 @@ export class Conversation {
     if (qty <= 0) { this.reset(); return this.reply("That is less than one lot, so there is nothing to exit.", "completed"); }
     if (d.orderType === "LIMIT" && d.price === undefined) return this.askUser({ slot: "price", question: "At what price?" });
     const side = pos.quantity > 0 ? "SELL" : "BUY";
-    await this.prepareOrder(ins, side, qty, pos.product, { ...d, orderType: d.orderType === "LIMIT" ? "LIMIT" : "MARKET" });
+    // A market square-off clears the position's open orders first; a limit exit (a target) leaves the stop loss in place.
+    const limit = d.orderType === "LIMIT";
+    await this.prepareOrder(ins, side, qty, pos.product, { ...d, orderType: limit ? "LIMIT" : "MARKET" }, undefined, undefined, limit ? undefined : pos.quantity);
+  }
+
+  /**
+   * Gets a square-off ready to go out, so no other order on the instrument can fill after the exit and open a new
+   * position (the double sell of 10 Dec). Fast in the usual cases:
+   * - No open order on the instrument (Buddy's copy of the order book, just read for the risk check and kept current
+   *   by the broker's order updates): nothing to do, no extra request.
+   * - A stop loss for exactly this exit: it is modified to a market order and becomes the exit itself. One request,
+   *   and only one exit order ever exists. If the broker won't modify it, it is cancelled and the exit sent as usual.
+   * - Any other open order (a target, a pending entry), whatever its quantity: cancelled first, then the position is
+   *   re-read in case something filled meanwhile.
+   * Returns the converted stop loss when that is the exit, or why the exit must not be sent.
+   */
+  private async prepareExit(b: Broker, req: OrderRequest, held: number): Promise<{ cancelled: number; converted?: Order; stop?: string }> {
+    const symbol = req.instrument.tradingsymbol;
+    const name = this.nameOf(symbol);
+    const open = (await this.d.snapshot()).orders.filter((o) => o.tradingsymbol === symbol && OPEN_STATES.includes(o.status));
+    if (!open.length) return { cancelled: 0 };
+    const isSl = (o: Order) => o.orderType === "SL-M" || o.orderType === "SL";
+    const sl = open.find((o) => isSl(o) && o.status === "TRIGGER_PENDING" && o.side === req.side && o.product === req.product && o.quantity - o.filledQuantity === req.quantity);
+    const couldnt = (o: Order, e: unknown) => ({ stop: `I couldn't cancel your ${isSl(o) ? "stop loss" : "open order"} on ${name} (${(e as Error).message}), so I didn't square off: it may have just filled, or could still fill after the exit. Check your open orders and position.` });
+    const cancel = async (o: Order) => {
+      await b.cancelOrder(o.id); // accepted by the broker: it won't fill (one that already filled makes the broker refuse)
+      this.d.audit("order_cancelled", { id: o.id, symbol, reason: "square-off", side: o.side, quantity: o.quantity, orderType: o.orderType, triggerPrice: o.triggerPrice });
+    };
+    let cancelled = 0;
+    const others = open.filter((o) => o !== sl);
+    for (const o of others) {
+      try { await cancel(o); cancelled++; } catch (e) { return { cancelled, ...couldnt(o, e) }; }
+    }
+    if (others.length) {
+      const now = (await b.positions()).find((p) => p.tradingsymbol === symbol && p.product === req.product)?.quantity ?? 0;
+      if (now !== held) {
+        return { cancelled, stop: now === 0
+          ? `Your ${name} position is already closed (an open order filled just now), so I didn't send an exit.`
+          : `Your ${name} position changed to ${now} while I was cancelling its open orders, so I didn't send the exit. Say square off again if you still want out.` };
+      }
+    }
+    if (sl) {
+      try {
+        const converted = await b.modifyOrder(sl.id, { orderType: "MARKET" }, sl);
+        this.d.audit("order_converted", { id: sl.id, symbol, from: sl.orderType, to: "MARKET", reason: "square-off", triggerPrice: sl.triggerPrice });
+        return { cancelled, converted };
+      } catch {
+        // The broker wouldn't turn it into a market order (or didn't answer): cancel it, then exit as usual.
+        // If the modify did go through after all, the order is no longer cancellable and we stop here.
+        try { await cancel(sl); cancelled++; } catch (e) { return { cancelled, ...couldnt(sl, e) }; }
+      }
+    }
+    return { cancelled };
   }
 
   /** "square off all" / "sab nikal do": one market order per open position, sent together. */
@@ -571,6 +644,17 @@ export class Conversation {
     }
     this.busy = true; this.state("executing");
     try {
+      // First deal with each position's open orders (stop losses, targets), so none can fill after its exit.
+      // A stop loss for the whole position becomes that position's exit.
+      let cancelled = 0;
+      const converted: Array<{ r: OrderRequest; o: Order }> = [];
+      for (const r of [...reqs]) {
+        const held = open.find((p) => p.tradingsymbol === r.instrument.tradingsymbol && p.product === r.product)!.quantity;
+        const prep = await this.prepareExit(b, r, held);
+        cancelled += prep.cancelled;
+        if (prep.stop) { reqs.splice(reqs.indexOf(r), 1); skipped.push(`${r.instrument.tradingsymbol} (${prep.stop})`); }
+        else if (prep.converted) { reqs.splice(reqs.indexOf(r), 1); converted.push({ r, o: prep.converted }); }
+      }
       // Sent together. The live broker paces them (at most 8 a second, see OrderRateLimiter), so this never
       // trips Kite's 10 orders/second limit. An uncertain outcome is checked in the order book, never resent.
       const send = async (r: OrderRequest): Promise<{ r: OrderRequest; o: Order } | { r: OrderRequest; e: Error }> => {
@@ -583,14 +667,15 @@ export class Conversation {
           return { r, e: e as Error };
         }
       };
-      const results = await Promise.all(reqs.map(send));
+      const results = [...converted, ...(await Promise.all(reqs.map(send)))];
       let sent = 0;
       for (const res of results) {
         if ("o" in res) { sent++; this.d.audit("order", res.o); if (!this.isFinal(res.o)) this.tracking.set(res.o.id, { until: this.now() + 60_000, summary: this.summarise(res.r, res.o.averagePrice || 0) }); }
         else skipped.push(`${res.r.instrument.tradingsymbol} (${res.e.message})`);
       }
       void this.d.refresh().catch(() => undefined);
-      const head = sent ? `Squaring off ${sent} position${sent > 1 ? "s" : ""} at market.` : "Nothing was squared off.";
+      const head = (sent ? `Squaring off ${sent} position${sent > 1 ? "s" : ""} at market.` : "Nothing was squared off.")
+        + (cancelled ? ` Cancelled ${cancelled} open order${cancelled > 1 ? "s" : ""} on them first.` : "");
       this.reply(`${head}${skipped.length ? ` Not exited: ${skipped.join(", ")}.` : ""}`, sent ? "completed" : "error");
     } finally { this.busy = false; }
   }
@@ -725,6 +810,8 @@ export class Conversation {
     if (!d.orderType || (d.orderType === "LIMIT" && d.price === undefined)) return this.askUser({ slot: "price", question: "At what price? Or say market." });
     if (d.quantity === undefined) {
       if (!fno) return this.askUser({ slot: "quantity", question: "How many shares?" });
+      // "lots" was heard but not the number: ask. The 1-lot default is only for when no quantity was said at all.
+      if (d.unit === "LOTS") return this.askUser({ slot: "quantity", question: "How many lots?" });
       d.quantity = 1; d.unit = "LOTS";
     }
     const unit = d.unit ?? this.guessUnit(d.quantity, ins);
@@ -759,6 +846,7 @@ export class Conversation {
     return evaluateRisk({
       order: req, ltp: req.triggerPrice ?? ltp, settings: this.d.risk(), positions, margins, requiredMargin,
       realisedToday: positions.reduce((a, p) => a + p.realised, 0), unrealisedToday: positions.reduce((a, p) => a + p.unrealised, 0),
+      dayPnl: todayPnl(positions),
       killSwitch: this.d.killSwitch.get(), marketOpen: this.d.market().isOpen(req.instrument),
     });
   }
@@ -778,7 +866,8 @@ export class Conversation {
   }
 
   /** Builds the order, checks it against your limits, then places it straight away or says why it can't. */
-  private async prepareOrder(ins: Instrument, side: "BUY" | "SELL", qty: number, product: OrderRequest["product"], d: ParsedIntent, trigger?: number, preface?: string) {
+  /** `exitOf`: this order squares off a position of that (signed) quantity; its open orders are cancelled first. */
+  private async prepareOrder(ins: Instrument, side: "BUY" | "SELL", qty: number, product: OrderRequest["product"], d: ParsedIntent, trigger?: number, preface?: string, exitOf?: number) {
     const ltp = await this.ltpOf(ins);
     if (ltp === undefined) { this.reset(); return this.reply(`No live price for ${ins.tradingsymbol} right now.`, "error"); }
     const orderType = d.orderType ?? "MARKET";
@@ -815,14 +904,14 @@ export class Conversation {
     this.d.send({ type: "orderCard", card });
     if (d.source === "CLAUDE" && !this.llmConfirmed) {
       // The AI fallback understood this one, not the rules: read the exact order back and wait for "confirm".
-      this.pending = { kind: "order", req, summary, preface, expires: this.now() + CONFIRM_WINDOW_MS };
+      this.pending = { kind: "order", req, summary, preface, exitOf, expires: this.now() + CONFIRM_WINDOW_MS };
       this.last = { draft: memory, at: this.now(), outcome: "cancelled" };
       this.trace("risk", "confirm", "AI-parsed order");
       this.d.audit("confirm_requested", { tag: req.tag, source: "CLAUDE" });
       return this.reply(`${preface ? `${preface} ` : ""}${summary} Say confirm to place it.`, "clarification");
     }
     this.last = { draft: memory, at: this.now(), outcome: "placed" };
-    await this.execute(req, summary, preface);
+    await this.execute(req, summary, preface, exitOf);
   }
 
   /** Clears a waiting confirmation; an order waiting on screen is taken down too. */
@@ -872,11 +961,11 @@ export class Conversation {
     if (blocked) { this.d.send({ type: "orderCard", card: null }); this.reply(blocked, "error"); return; }
     this.d.audit("confirmed", { tag: pend.req.tag });
     if (this.last) this.last.outcome = "placed";
-    await this.execute(pend.req, pend.summary, pend.preface);
+    await this.execute(pend.req, pend.summary, pend.preface, pend.exitOf);
   }
 
   /** Sends the order once (never resent), then speaks the result. The portfolio reloads in the background. */
-  private async execute(req: OrderRequest, summary: string, preface?: string) {
+  private async execute(req: OrderRequest, summary: string, preface?: string, exitOf?: number) {
     this.busy = true;
     this.state("executing");
     try {
@@ -886,8 +975,18 @@ export class Conversation {
       }
       const b = this.d.broker();
       let order: Order | undefined;
+      if (exitOf !== undefined) {
+        const prep = await this.prepareExit(b, req, exitOf);
+        if (prep.stop) { this.trace("broker", "block", "open orders"); this.reply(prep.stop, "error"); void this.d.refresh().catch(() => undefined); return; }
+        const notes = [
+          prep.cancelled ? `Cancelled ${prep.cancelled === 1 ? "its open order" : `its ${prep.cancelled} open orders`}.` : "",
+          prep.converted ? "Turned your stop loss into the exit." : "",
+        ].filter(Boolean).join(" ");
+        if (notes) preface = `${preface ? `${preface} ` : ""}${notes}`;
+        order = prep.converted;
+      }
       try {
-        order = await b.placeOrder(req);
+        order ??= await b.placeOrder(req);
       } catch (e) {
         if (e instanceof BrokerError && (e.code === "NETWORK" || e.code === "UNKNOWN")) {
           // Outcome uncertain: never resend. Check the order book for our tag.

@@ -2,7 +2,7 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 import { randomUUID } from "node:crypto";
 import { and, desc, eq } from "drizzle-orm";
 import { z } from "zod";
-import { auditEvents, brokerConnections, openDb, paperOrders, paperPositions, user, userSettings, type Db } from "@buddy/db";
+import { auditEvents, brokerConnections, openDb, paperAccounts, paperOrders, paperPositions, user, userSettings, type Db } from "@buddy/db";
 import { keyRingFrom, mask, open, seal, type KeyRing } from "@buddy/crypto";
 import { loadAccountsConfig, type AccountsConfig } from "./config.js";
 import { createMailer, type Mailer } from "./mailer.js";
@@ -76,11 +76,22 @@ export async function buildAccountsApp(opts: AccountsAppOptions = {}): Promise<A
    * Everything the app needs after a login, in one answer: settings, paper book, broker connections and the Kite
    * login. The service sleeps on the free plan and each round trip costs ~300 ms, so login is one request, not six.
    */
-  async function bootstrap(userId: string, ip: string) {
-    const [settingsRows, orders, positions, conns] = await Promise.all([
-      db.select().from(userSettings).where(eq(userSettings.userId, userId)),
+  /** The user's paper book: orders, positions, and the running day (which trading day, P&L of earlier days). */
+  async function paperBook(userId: string) {
+    const [orders, positions, [acct]] = await Promise.all([
       db.select().from(paperOrders).where(eq(paperOrders.userId, userId)).orderBy(desc(paperOrders.createdAt)).limit(1000),
       db.select().from(paperPositions).where(eq(paperPositions.userId, userId)),
+      db.select().from(paperAccounts).where(eq(paperAccounts.userId, userId)),
+    ]);
+    return {
+      orders: orders.map(({ userId: _u, ...o }) => o), positions: positions.map(({ userId: _u, ...p }) => p),
+      day: acct?.day ?? null, carried: acct?.carried ?? 0,
+    };
+  }
+  async function bootstrap(userId: string, ip: string) {
+    const [settingsRows, paper, conns] = await Promise.all([
+      db.select().from(userSettings).where(eq(userSettings.userId, userId)),
+      paperBook(userId),
       db.select().from(brokerConnections).where(eq(brokerConnections.userId, userId)),
     ]);
     const row = settingsRows[0];
@@ -94,7 +105,7 @@ export async function buildAccountsApp(opts: AccountsAppOptions = {}): Promise<A
     }
     return {
       settings: { risk: row?.risk ?? null, prefs: row?.prefs ?? {}, killSwitch: row?.killSwitch ?? false },
-      paper: { orders: orders.map(({ userId: _u, ...o }) => o), positions: positions.map(({ userId: _u, ...p }) => p) },
+      paper,
       brokers: conns.map(view),
       kite: kiteLogin,
     };
@@ -272,23 +283,29 @@ export async function buildAccountsApp(opts: AccountsAppOptions = {}): Promise<A
     orderType: z.string().max(10), product: z.string().max(10), price: z.number().nullable(), triggerPrice: z.number().nullable(),
     status: z.string().max(20), filledQuantity: z.number().int(), averagePrice: z.number(), createdAt: z.string().optional(),
   });
-  const paperPosition = z.object({ symbol: z.string().max(60), exchange: z.string().max(10), product: z.string().max(10), quantity: z.number().int(), averagePrice: z.number(), realised: z.number() });
-  app.get("/api/me/paper", { preHandler: requireUser() }, async (req) => {
-    const userId = me(req).id;
-    const orders = await db.select().from(paperOrders).where(eq(paperOrders.userId, userId)).orderBy(desc(paperOrders.createdAt)).limit(1000);
-    const positions = await db.select().from(paperPositions).where(eq(paperPositions.userId, userId));
-    return { orders: orders.map(({ userId: _u, ...o }) => o), positions: positions.map(({ userId: _u, ...p }) => p) };
+  const paperPosition = z.object({
+    symbol: z.string().max(60), exchange: z.string().max(10), product: z.string().max(10), quantity: z.number().int(), averagePrice: z.number(), realised: z.number(),
+    dayRef: z.number().nullable().optional(), dayRealised: z.number().optional(),
   });
+  app.get("/api/me/paper", { preHandler: requireUser() }, async (req) => paperBook(me(req).id));
   /** The app sends its whole paper book after each change; it replaces what is stored. */
   app.put("/api/me/paper", { preHandler: requireUser() }, async (req, reply) => {
-    const b = z.object({ orders: z.array(paperOrder).max(1000), positions: z.array(paperPosition).max(500) }).safeParse(req.body);
+    const b = z.object({
+      orders: z.array(paperOrder).max(1000), positions: z.array(paperPosition).max(500),
+      // Sent by apps from 1.3.2; older apps leave the running day as it is.
+      day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(), carried: z.number().optional(),
+    }).safeParse(req.body);
     if (!b.success) return reply.code(400).send({ error: "invalid", issues: b.error.issues });
     const userId = me(req).id;
     await db.transaction(async (tx) => {
       await tx.delete(paperOrders).where(eq(paperOrders.userId, userId));
       await tx.delete(paperPositions).where(eq(paperPositions.userId, userId));
       if (b.data.orders.length) await tx.insert(paperOrders).values(b.data.orders.map((o) => ({ ...o, id: randomUUID(), userId, createdAt: o.createdAt ? new Date(o.createdAt) : new Date() })));
-      if (b.data.positions.length) await tx.insert(paperPositions).values(b.data.positions.map((p) => ({ ...p, userId })));
+      if (b.data.positions.length) await tx.insert(paperPositions).values(b.data.positions.map((p) => ({ ...p, dayRef: p.dayRef ?? null, dayRealised: p.dayRealised ?? 0, userId })));
+      if (b.data.day !== undefined || b.data.carried !== undefined) {
+        const acct = { day: b.data.day ?? null, carried: b.data.carried ?? 0, updatedAt: new Date() };
+        await tx.insert(paperAccounts).values({ userId, ...acct }).onConflictDoUpdate({ target: paperAccounts.userId, set: acct });
+      }
     });
     return { ok: true, orders: b.data.orders.length, positions: b.data.positions.length };
   });
@@ -296,6 +313,7 @@ export async function buildAccountsApp(opts: AccountsAppOptions = {}): Promise<A
     const userId = me(req).id;
     await db.delete(paperOrders).where(eq(paperOrders.userId, userId));
     await db.delete(paperPositions).where(eq(paperPositions.userId, userId));
+    await db.delete(paperAccounts).where(eq(paperAccounts.userId, userId));
     await audit(userId, "paper_reset");
     return { ok: true };
   });

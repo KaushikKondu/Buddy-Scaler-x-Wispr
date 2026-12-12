@@ -171,3 +171,77 @@ describe("cloud speech-to-text (OpenAI-compatible)", () => {
     expect(h.openai).toBe("key not set");
   });
 });
+
+describe("squaring off never leaves an order that could fill after the exit", () => {
+  const orders = async () => (await state()).orders as Array<{ tradingsymbol: string; status: string; orderType: string; side: string }>;
+  const pos = async (sym: string) => ((await state()).positions as Array<{ tradingsymbol: string; quantity: number }>).find((p) => p.tradingsymbol === sym)?.quantity ?? 0;
+  const stillOpen = async () => (await orders()).filter((o) => ["OPEN", "TRIGGER_PENDING", "PARTIAL"].includes(o.status));
+
+  it("a stop loss for the whole position becomes the exit: one order, nothing left to fire", async () => {
+    await say("buy 10 shares reliance");
+    expect(await say("set my stop loss at 1300")).toMatch(/Stop loss set/);
+    const r = await say("square off reliance");
+    expect(r).toMatch(/Turned your stop loss into the exit\. .*Sold 10 RELIANCE/);
+    expect(await pos("RELIANCE")).toBe(0);
+    const os = await orders();
+    expect(os.filter((o) => o.side === "SELL")).toHaveLength(1); // the stop loss itself was the exit
+    expect(os.find((o) => o.side === "SELL")!.status).toBe("COMPLETE");
+    expect(await stillOpen()).toEqual([]);
+  });
+
+  it("if the broker won't convert the stop loss, it is cancelled first, then the exit goes", async () => {
+    await say("buy 10 shares reliance");
+    await say("set my stop loss at 1300");
+    ctx.broker().modifyOrder = async () => { throw new Error("modification not allowed"); };
+    expect(await say("square off reliance")).toMatch(/Cancelled its open order\. .*Sold 10 RELIANCE/);
+    expect(await pos("RELIANCE")).toBe(0);
+    expect((await orders()).find((o) => o.orderType === "SL-M")!.status).toBe("CANCELLED");
+  });
+
+  it("doesn't exit when the stop loss can be neither converted nor cancelled: it may have filled", async () => {
+    await say("buy 10 shares reliance");
+    await say("set my stop loss at 1300");
+    ctx.broker().modifyOrder = async () => { throw new Error("modification not allowed"); };
+    ctx.broker().cancelOrder = async () => { throw new Error("network down"); };
+    expect(await say("square off reliance")).toMatch(/couldn't cancel your stop loss on .*RELIANCE.*network down.*didn't square off/i);
+    expect(await pos("RELIANCE")).toBe(10);
+  });
+
+  it("a target is cancelled and the stop loss becomes the exit", async () => {
+    await say("buy 10 shares reliance");
+    await say("set my stop loss at 1300");
+    await say("sell 10 shares reliance at 2000 limit"); // a target
+    expect(await say("square off reliance")).toMatch(/Cancelled its open order\. Turned your stop loss into the exit\./);
+    expect(await pos("RELIANCE")).toBe(0);
+    expect(await stillOpen()).toEqual([]);
+  });
+
+  it("'square off all' does the same for every position", async () => {
+    await say("buy 10 shares reliance");
+    await say("set my stop loss at 1300");
+    await say("buy 1 lot nifty 24000 ce");
+    expect(await say("square off all")).toMatch(/Squaring off 2 positions at market\./);
+    expect(((await state()).positions as Array<{ quantity: number }>).every((p) => p.quantity === 0)).toBe(true);
+    expect(await stillOpen()).toEqual([]);
+  });
+
+  it("a limit exit (a target) leaves the stop loss in place", async () => {
+    await say("buy 10 shares reliance");
+    await say("set my stop loss at 1300");
+    await say("sell 10 shares reliance at 2000 limit");
+    const os = await orders();
+    expect(os.find((o) => o.orderType === "SL-M")!.status).toBe("TRIGGER_PENDING");
+    expect(os.find((o) => o.orderType === "LIMIT")!.status).toBe("OPEN");
+  });
+
+  it("with no open orders, the exit goes straight out: no cancel, no conversion", async () => {
+    await say("buy 10 shares reliance");
+    let calls = 0;
+    const b = ctx.broker();
+    const cancel = b.cancelOrder.bind(b), modify = b.modifyOrder.bind(b);
+    b.cancelOrder = async (...a) => { calls++; return cancel(...a); };
+    b.modifyOrder = async (...a) => { calls++; return modify(...a); };
+    expect(await say("square off reliance")).toMatch(/^Done\. Sold 10 RELIANCE/);
+    expect(calls).toBe(0);
+  });
+});

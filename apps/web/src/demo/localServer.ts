@@ -1,6 +1,6 @@
 // Web demo backend: runs Buddy's real conversation engine, parser, resolver, risk engine and
 // paper broker inside the browser, on simulated prices. No Kite, Whisper or Claude in this mode.
-import { BUDDY_VERSION, type ClientMessage, type HealthStatus, type Margins, type Order, type Position, type RiskSettings, type ServerMessage, type TradingPrefs } from "@buddy/shared";
+import { BUDDY_VERSION, todayPnl, type ClientMessage, type HealthStatus, type Margins, type Order, type Position, type RiskSettings, type ServerMessage, type TradingPrefs } from "@buddy/shared";
 import { InstrumentResolver } from "@buddy/nlu";
 import { PaperBroker } from "@buddy/broker";
 import { DEMO_RISK } from "@buddy/risk";
@@ -49,8 +49,9 @@ export class LocalServer {
     this.market.watch([...positions.map((p) => p.tradingsymbol), ...orders.filter((o) => ["OPEN", "TRIGGER_PENDING", "PARTIAL"].includes(o.status)).map((o) => o.tradingsymbol)]);
     this.emit({ type: "positions", positions });
     this.emit({ type: "orders", orders });
-    this.emit({ type: "pnl", realised, unrealised, total: realised + unrealised, margins });
-    this.emit({ type: "risk", settings: this.risk ?? DEMO_RISK, dailyLossUsed: Math.max(0, -(realised + unrealised)) });
+    const today = todayPnl(positions);
+    this.emit({ type: "pnl", realised, unrealised, total: today, margins });
+    this.emit({ type: "risk", settings: this.risk ?? DEMO_RISK, dailyLossUsed: Math.max(0, -today) });
   }
 
   private async tick() {

@@ -96,3 +96,24 @@ describe("parseCommand", () => {
     expect(parseCommand("what time is the meeting").action).toBeUndefined();
   });
 });
+
+describe("mishearings from a live session (10 Dec)", () => {
+  it("'cancel the stop loss' cancels the stop loss, it doesn't set one", () => {
+    for (const t of ["cancel the stop loss order", "stop loss cancel kar do", "SL hata do", "remove my stop loss"]) {
+      expect(parseCommand(t), t).toMatchObject({ action: "CANCEL", stopLoss: true });
+    }
+    expect(parseCommand("set my stop loss at 1300")).toMatchObject({ action: "SET_SL", slTrigger: 1300 });
+  });
+  it("'paan shlot' is five lots", () => {
+    expect(parseCommand("sensex 84500 ke paan shlot kharid lo. Put.")).toMatchObject({ action: "BUY", strike: 84500, optionType: "PE", quantity: 5, unit: "LOTS", instrumentText: "sensex" });
+  });
+  it("run-together 'putke' and 'kharidlo', and 'foot' after a strike", () => {
+    expect(parseCommand("sensex 84400 putke, 5 lots, kharid, lo.")).toMatchObject({ action: "BUY", strike: 84400, optionType: "PE", quantity: 5, unit: "LOTS" });
+    expect(parseCommand("sensex 84400 foot ke 5 lot kharidlo.")).toMatchObject({ action: "BUY", strike: 84400, optionType: "PE", quantity: 5, unit: "LOTS" });
+  });
+  it("'lots' heard without a number leaves the quantity open (to be asked), never 1", () => {
+    const p = parseCommand("sensex 84500 ke chhey shlot kharid lo put");
+    expect(p).toMatchObject({ action: "BUY", unit: "LOTS" });
+    expect(p.quantity).toBeUndefined();
+  });
+});

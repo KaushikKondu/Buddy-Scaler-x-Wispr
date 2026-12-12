@@ -159,9 +159,14 @@ export class KiteBroker implements Broker {
     } catch (e) { throw mapError(e); }
   }
 
-  async modifyOrder(orderId: string, changes: OrderChanges): Promise<Order> {
+  async modifyOrder(orderId: string, changes: OrderChanges, known?: Order): Promise<Order> {
     try {
-      await this.kc.modifyOrder("regular", orderId, { quantity: changes.quantity, price: changes.price, trigger_price: changes.triggerPrice });
+      await this.kc.modifyOrder("regular", orderId, {
+        quantity: changes.quantity, price: changes.price, trigger_price: changes.triggerPrice,
+        ...(changes.orderType === "MARKET" ? { order_type: "MARKET", market_protection: -1 } : {}),
+      } as Parameters<Connect["modifyOrder"]>[2]);
+      // A market conversion is answered at once, like a new order: its fill arrives over the order updates.
+      if (changes.orderType === "MARKET" && known) return { ...known, orderType: "MARKET", price: null, triggerPrice: null, status: "SUBMITTED" };
       const h = await this.kc.getOrderHistory(orderId);
       return this.toOrder(h[h.length - 1]!);
     } catch (e) { throw mapError(e); }
@@ -188,6 +193,7 @@ export class KiteBroker implements Broker {
         return {
           tradingsymbol: p.tradingsymbol, exchange: p.exchange as Exchange, product: p.product as Position["product"], quantity: p.quantity,
           averagePrice: p.average_price, ltp: p.last_price, realised: p.realised, unrealised: p.unrealised,
+          dayPnl: p.m2m, // today's P&L: an overnight position counts from yesterday's close
           stopLoss: sl?.triggerPrice ?? null, target: null,
         };
       });

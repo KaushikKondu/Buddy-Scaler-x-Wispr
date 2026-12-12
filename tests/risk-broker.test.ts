@@ -146,3 +146,109 @@ describe("order rate limit (Kite: 10 orders/second per API key)", () => {
     expect(mock.calls).toBe(1);
   });
 });
+
+describe("paper broker: each trading day starts fresh, like a real account", () => {
+  // IST wall-clock time on a given date, as a Date. 2026-12-09 is a Wednesday.
+  const ist = (date: string, hhmm: string) => new Date(`${date}T${hhmm}:00+05:30`);
+  const setup = (start: Date, funds = 1_000_000) => {
+    let now = start;
+    const prices: Record<string, number> = { NIFTYTESTCE: 100, RELIANCE: 1400 };
+    const b = new PaperBroker((s) => prices[s], (s) => (s === "RELIANCE" ? RELIANCE : s === "NIFTYTESTCE" ? NIFTY_CE : undefined), funds, () => now);
+    return { b, prices, at: (d: Date) => { now = d; } };
+  };
+  const pnl = async (b: PaperBroker) => (await b.positions()).reduce((a, p) => a + (p.dayPnl ?? 0), 0);
+
+  it("a new day empties the order book, zeroes today's P&L and keeps booked P&L in the funds", async () => {
+    const { b, prices, at } = setup(ist("2026-12-09", "10:00"));
+    await b.placeOrder(req({ tag: "B", product: "NRML" }));
+    prices.NIFTYTESTCE = 120;
+    await b.placeOrder(req({ tag: "S", side: "SELL", product: "NRML" })); // +1,500 booked
+    await b.placeOrder(req({ tag: "L", orderType: "LIMIT", price: 50, product: "NRML" })); // still pending at the close
+    expect(await pnl(b)).toBe(1500);
+    expect((await b.orders()).length).toBe(3);
+
+    at(ist("2026-12-10", "09:30"));
+    expect(await b.orders()).toEqual([]); // the pending limit lapsed with the old day
+    expect(await b.positions()).toEqual([]); // the closed position is gone
+    expect(await pnl(b)).toBe(0);
+    expect((await b.margins()).available).toBe(1_001_500); // ₹10L + yesterday's ₹1,500
+  });
+
+  it("night practice belongs to the evening's session; the day turns at 09:00 IST", async () => {
+    const { b, at } = setup(ist("2026-12-09", "22:00"));
+    await b.placeOrder(req({ tag: "N1", product: "NRML" }));
+    at(ist("2026-12-10", "02:30"));
+    await b.placeOrder(req({ tag: "N2", product: "NRML" }));
+    expect((await b.orders()).length).toBe(2); // still the same session after midnight
+    at(ist("2026-12-10", "09:00"));
+    expect((await b.orders()).length).toBe(0);
+  });
+
+  it("an overnight position counts today's P&L from yesterday's close, and funds stay exact", async () => {
+    const { b, prices, at } = setup(ist("2026-12-09", "10:00"));
+    await b.placeOrder(req({ tag: "B", product: "NRML" })); // long 75 @ 100
+    prices.NIFTYTESTCE = 110; // the close
+    at(ist("2026-12-10", "09:15"));
+    expect(await pnl(b)).toBe(0); // yesterday's +750 isn't today's
+    prices.NIFTYTESTCE = 104;
+    expect(await pnl(b)).toBe(-450); // down 6 from the close
+    const [p] = await b.positions();
+    expect(p).toMatchObject({ averagePrice: 100, quantity: 75 }); // entry price unchanged
+    await b.placeOrder(req({ tag: "S", side: "SELL", product: "NRML" }));
+    expect(await pnl(b)).toBe(-450);
+    at(ist("2026-12-11", "09:15"));
+    expect((await b.margins()).available).toBe(1_000_300); // bought 100, sold 104: +300 overall
+  });
+
+  it("squares off intraday positions at 15:20 with an order in the book, but not ones opened after it", async () => {
+    const { b, prices, at } = setup(ist("2026-12-09", "11:00"));
+    await b.placeOrder(req({ tag: "M", product: "MIS" }));
+    await b.placeOrder(req({ tag: "SL", side: "SELL", orderType: "SL-M", triggerPrice: 80, product: "MIS" }));
+    prices.NIFTYTESTCE = 108;
+    at(ist("2026-12-09", "15:19"));
+    expect((await b.positions())[0]!.quantity).toBe(75);
+    at(ist("2026-12-09", "15:20"));
+    const [p] = await b.positions();
+    expect(p).toMatchObject({ quantity: 0, realised: 600 });
+    const orders = await b.orders();
+    expect(orders[0]).toMatchObject({ side: "SELL", quantity: 75, status: "COMPLETE", statusMessage: "Auto square-off (intraday)" });
+    expect(orders.find((o) => o.tag === "SL")!.status).toBe("CANCELLED");
+
+    at(ist("2026-12-09", "21:00")); // practising at night on demo prices
+    await b.placeOrder(req({ tag: "N", product: "MIS" }));
+    at(ist("2026-12-09", "23:00"));
+    expect((await b.positions()).find((x) => x.quantity !== 0)).toBeTruthy(); // left open tonight
+    at(ist("2026-12-10", "09:00"));
+    expect((await b.positions()).filter((x) => x.quantity !== 0)).toEqual([]); // closed when the new day starts
+  });
+
+  it("keeps the running day through a save and load, and rolls a book saved on an earlier day", async () => {
+    const first = setup(ist("2026-12-09", "10:00"));
+    await first.b.placeOrder(req({ tag: "B", product: "NRML" }));
+    first.prices.NIFTYTESTCE = 120;
+    await first.b.placeOrder(req({ tag: "S", side: "SELL", product: "NRML" }));
+    const book = first.b.exportBook();
+    expect(book).toMatchObject({ day: "2026-12-09", carried: 0 });
+
+    const same = setup(ist("2026-12-09", "14:00"));
+    same.b.importBook(book);
+    expect((await same.b.orders()).length).toBe(2); // same day: nothing lost
+
+    const next = setup(ist("2026-12-10", "10:00"));
+    next.b.importBook(book);
+    expect(await next.b.orders()).toEqual([]);
+    expect(next.b.exportBook()).toMatchObject({ day: "2026-12-10", carried: 1500 });
+
+    // A book saved before days were tracked (no day, no carried) belongs to the day of its last order.
+    const old = setup(ist("2026-12-10", "10:00"));
+    old.b.importBook({ orders: book.orders, positions: book.positions });
+    expect(await old.b.orders()).toEqual([]);
+    expect((await old.b.margins()).available).toBe(1_001_500);
+  });
+
+  it("the daily loss limit uses today's P&L when the broker gives it", () => {
+    const yesterdayLoss = { ...longPos, product: "NRML" as const, unrealised: -20000, dayPnl: -500 };
+    expect(evaluateRisk({ ...base, positions: [yesterdayLoss], unrealisedToday: -20000, dayPnl: -500, order: req() }).verdict).toBe("EXECUTE");
+    expect(evaluateRisk({ ...base, positions: [yesterdayLoss], dayPnl: -12000, order: req() }).verdict).toBe("BLOCK");
+  });
+});
