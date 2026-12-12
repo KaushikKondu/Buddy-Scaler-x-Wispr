@@ -19,6 +19,7 @@ describe("push-to-talk in the engine", () => {
   let whisper: Server;
   let heard = "buy 10 shares reliance";
   let pills: boolean[];
+  let places: string[];
   let sizes: Array<[number, number]>;
   let ws: WebSocket;
   let got: ServerMessage[];
@@ -33,10 +34,10 @@ describe("push-to-talk in the engine", () => {
     dir = mkdtempSync(join(tmpdir(), "buddy-ptt-"));
     whisper = createServer((_req, res) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ text: heard })); });
     await new Promise<void>((r) => whisper.listen(0, "127.0.0.1", r));
-    pills = []; sizes = []; heard = "buy 10 shares reliance";
+    pills = []; sizes = []; places = []; heard = "buy 10 shares reliance";
     ctx = await buildApp({
       config: loadConfig({ BUDDY_DATA_DIR: dir, WHISPER_URL: `http://127.0.0.1:${(whisper.address() as AddressInfo).port}` } as NodeJS.ProcessEnv),
-      tickMs: 0, whisperHealth: true, onPill: (show) => pills.push(show), onPillSize: (w, h) => sizes.push([w, h]),
+      tickMs: 0, whisperHealth: true, onPill: (show, position) => { pills.push(show); places.push(position); }, onPillSize: (w, h) => sizes.push([w, h]),
     });
     await ctx.app.inject({ method: "POST", url: "/api/risk", payload: DEMO_RISK });
     await ctx.app.listen({ port: 0, host: "127.0.0.1" });
@@ -122,6 +123,16 @@ describe("push-to-talk in the engine", () => {
     expect(audit().some((e) => e.event === "echo_dropped")).toBe(false);
   });
 
+  it("the pill's ✕ cancels: the hold ends as cancelled and its recording is refused", async () => {
+    ctx.talk.keyEvent("leftOption", true);
+    await sleep(300);
+    send({ type: "ptt", down: false, cancel: true });
+    await waitFor(() => got.some((m) => m.type === "ptt" && m.cancelled));
+    send({ type: "audio", wavBase64: wav, source: "pill" });
+    await waitFor(() => audit().some((e) => e.event === "audio_dropped_ptt"));
+    expect(audit().some((e) => e.event === "stt")).toBe(false);
+  });
+
   it("the pill can be turned off: it is hidden and the key does nothing", async () => {
     await waitFor(() => pills.length > 0);
     expect(pills.at(-1)).toBe(true);
@@ -140,6 +151,18 @@ describe("push-to-talk in the engine", () => {
     expect(sizes).toEqual([[213, 48], [480, 24]]);
   });
 
+  it("the pill's place is a setting: bottom by default, and changing it moves the pill at once", async () => {
+    await waitFor(() => pills.length > 0);
+    expect(places.at(-1)).toBe("bottom");
+    for (const side of ["left", "top", "right", "bottom"]) {
+      expect((await ctx.app.inject({ method: "POST", url: "/api/talk", payload: { position: side } })).statusCode).toBe(200);
+      expect(places.at(-1)).toBe(side);
+      expect(pills.at(-1)).toBe(true);
+    }
+    expect((await ctx.app.inject({ url: "/api/talk" })).json()).toMatchObject({ position: "bottom" });
+    expect((await ctx.app.inject({ method: "POST", url: "/api/talk", payload: { position: "middle" } })).statusCode).toBe(400);
+  });
+
   it("reports the Input Monitoring permission in health", async () => {
     ctx.talk.permission("denied");
     expect((await ctx.app.inject({ url: "/api/health" })).json().keysPermission).toBe("denied");
@@ -147,12 +170,12 @@ describe("push-to-talk in the engine", () => {
 });
 
 describe("talk settings are per user on this Mac", () => {
-  it("defaults to Left Option with the pill on, and keeps each user's own choice", () => {
+  it("defaults to Left Option with the pill on at the bottom, and keeps each user's own choice", () => {
     const dir = mkdtempSync(join(tmpdir(), "buddy-talk-"));
-    expect(loadTalkSettings(dir, "alice")).toEqual({ key: "leftOption", pill: true });
-    saveTalkSettings(dir, "alice", { key: "rightCommand", pill: false });
-    expect(loadTalkSettings(dir, "alice")).toEqual({ key: "rightCommand", pill: false });
-    expect(loadTalkSettings(dir, "bob")).toEqual({ key: "leftOption", pill: true });
+    expect(loadTalkSettings(dir, "alice")).toEqual({ key: "leftOption", pill: true, position: "bottom" });
+    saveTalkSettings(dir, "alice", { key: "rightCommand", pill: false, position: "left" });
+    expect(loadTalkSettings(dir, "alice")).toEqual({ key: "rightCommand", pill: false, position: "left" });
+    expect(loadTalkSettings(dir, "bob")).toEqual({ key: "leftOption", pill: true, position: "bottom" });
     rmSync(dir, { recursive: true, force: true });
   });
 });

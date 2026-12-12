@@ -35,6 +35,8 @@ export class TalkKeyController {
   chord() { if (this.hold) this.cancel(); }
   click(down: boolean) { down ? this.start() : this.finish(); }
   helperGone() { if (this.hold) this.cancel(); }
+  /** The pill's ✕: drop this hold; nothing is sent, even if the key is still held (its release then does nothing). */
+  cancelHold() { if (this.hold) this.cancel(); }
   setSpeaking(speaking: boolean) { this.speaking = speaking; }
   tick() { if (this.hold && this.now() - this.hold.startedAt > MAX_HOLD_MS) this.cancel(); }
 

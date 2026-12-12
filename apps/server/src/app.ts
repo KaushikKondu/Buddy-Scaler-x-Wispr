@@ -5,12 +5,12 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSyn
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { WebSocket } from "ws";
-import { BUDDY_VERSION, todayPnl, type ClientMessage, type HealthStatus, type Instrument, type TalkKeyName, type Margins, type Order, type Position, type RiskSettings, type ServerMessage, type TradingPrefs } from "@buddy/shared";
+import { BUDDY_VERSION, todayPnl, type ClientMessage, type HealthStatus, type Instrument, type PillPosition, type TalkKeyName, type Margins, type Order, type Position, type RiskSettings, type ServerMessage, type TradingPrefs } from "@buddy/shared";
 import { InstrumentResolver } from "@buddy/nlu";
 import { BrokerError, indianMarketOpen, OrderRateLimiter, PaperBroker, rateLimited, type Broker } from "@buddy/broker";
 import { loadConfig, type Config } from "./config.js";
 import { TalkKeyController } from "./talk-key.js";
-import { loadTalkSettings, saveTalkSettings, TALK_KEYS } from "./talk-settings.js";
+import { loadTalkSettings, PILL_POSITIONS, saveTalkSettings, TALK_KEYS } from "./talk-settings.js";
 import { SecretStore } from "./secrets.js";
 import { DemoMarket } from "./market/demo.js";
 import type { MarketData } from "./market/types.js";
@@ -38,8 +38,8 @@ export interface AppOptions {
   createKite?: typeof createKite;
   /** Kite market-data factory (instrument master + live ticker); tests pass a fake. */
   createKiteMarket?: (kc: ReturnType<typeof createKite>, apiKey: string, accessToken: string) => KiteMarket;
-  /** Desktop app: show or hide the floating pill (signed in and turned on in Settings). */
-  onPill?: (show: boolean) => void;
+  /** Desktop app: show or hide the floating pill (signed in and turned on in Settings), and which side it sits on. */
+  onPill?: (show: boolean, position: PillPosition) => void;
   /** Desktop app: the pill's size changed; its window should match (px). */
   onPillSize?: (width: number, height: number) => void;
 }
@@ -462,10 +462,12 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
   const talkEnabled = () => !needsLogin() && talkSettings().pill;
   const ptt = new TalkKeyController({ key: () => talkSettings().key, send: (m) => send(m), enabled: talkEnabled });
   let pillShown: boolean | undefined;
+  let pillPlace: PillPosition | undefined;
   /** Shows or hides the pill as sign-in and the setting change; a hold in progress ends if push-to-talk turns off. */
   const syncPill = () => {
     const want = talkEnabled();
-    if (want !== pillShown) { pillShown = want; opts.onPill?.(want); }
+    const place = talkSettings().position;
+    if (want !== pillShown || place !== pillPlace) { pillShown = want; pillPlace = place; opts.onPill?.(want, place); }
     if (!want && ptt.active()) ptt.helperGone();
   };
   const talkTimer = setInterval(() => { ptt.tick(); syncPill(); }, 1000);
@@ -754,7 +756,7 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
           }
           case "confirm": await conversation.confirmButton(); break;
           case "cancel": conversation.cancelButton(); break;
-          case "ptt": ptt.click(!!msg.down); break;
+          case "ptt": if (msg.cancel) ptt.cancelHold(); else ptt.click(!!msg.down); break;
           case "pillSize": {
             const clamp = (n: unknown, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.ceil(Number(n) || 0)));
             opts.onPillSize?.(clamp(msg.width, 24, 480), clamp(msg.height, 24, 240));
@@ -781,14 +783,15 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
     app.get("/", async (_r, reply) => reply.type("text/html").send("<h1>Buddy</h1><p>Web UI not built. Run <code>pnpm build</code>.</p>"));
   }
 
-  // Push-to-talk settings (per user on this Mac): pill on/off and the talk key.
+  // Push-to-talk settings (per user on this Mac): pill on/off, where it sits, and the talk key.
   app.get("/api/talk", async () => ({ ...talkSettings(), permission: keysPermission }));
-  app.post<{ Body: { pill?: unknown; key?: unknown } }>("/api/talk", async (req, reply) => {
+  app.post<{ Body: { pill?: unknown; key?: unknown; position?: unknown } }>("/api/talk", async (req, reply) => {
     const cur = talkSettings();
-    const { pill, key } = req.body ?? {};
+    const { pill, key, position } = req.body ?? {};
     if (pill !== undefined && typeof pill !== "boolean") return reply.code(400).send({ error: "pill must be true or false" });
     if (key !== undefined && !TALK_KEYS.includes(key as TalkKeyName)) return reply.code(400).send({ error: "Unknown talk key" });
-    const next = { pill: pill ?? cur.pill, key: (key as TalkKeyName | undefined) ?? cur.key };
+    if (position !== undefined && !PILL_POSITIONS.includes(position as PillPosition)) return reply.code(400).send({ error: "position must be bottom, top, left or right" });
+    const next = { pill: pill ?? cur.pill, key: (key as TalkKeyName | undefined) ?? cur.key, position: (position as PillPosition | undefined) ?? cur.position };
     saveTalkSettings(cfg.BUDDY_DATA_DIR, account.current?.id, next);
     syncPill();
     return { ...next, permission: keysPermission };

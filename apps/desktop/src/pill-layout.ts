@@ -1,17 +1,31 @@
 // Where the floating pill goes. Pure, so it can be tested without Electron.
-type Rect = { x: number; y: number; width: number; height: number };
+import type { PillPosition } from "@buddy/shared";
 
-/** New bounds of the given size with the same bottom-centre point. */
-export function resizeAnchored(cur: Rect, size: { width: number; height: number }): Rect {
-  const cx = cur.x + cur.width / 2, bottom = cur.y + cur.height;
-  return { x: Math.round(cx - size.width / 2), y: bottom - size.height, ...size };
+type Rect = { x: number; y: number; width: number; height: number };
+type Size = { width: number; height: number };
+
+/** The pill's gap from the screen edge it sits on. */
+const MARGIN = 24;
+
+/** The centre of the chosen side of the work area, 24 px in from that edge. */
+export function pillBounds(work: Rect, size: Size, side: PillPosition = "bottom"): Rect {
+  const cx = Math.round(work.x + (work.width - size.width) / 2);
+  const cy = Math.round(work.y + (work.height - size.height) / 2);
+  switch (side) {
+    case "top": return { x: cx, y: work.y + MARGIN, ...size };
+    case "left": return { x: work.x + MARGIN, y: cy, ...size };
+    case "right": return { x: work.x + work.width - size.width - MARGIN, y: cy, ...size };
+    default: return { x: cx, y: work.y + work.height - size.height - MARGIN, ...size };
+  }
 }
 
-/** Bottom-centre of the work area, 24 px above its bottom edge; a saved spot is kept only if it is still on screen. */
-export function pillBounds(work: Rect, size: { width: number; height: number }, saved?: { x: number; y: number }): Rect {
-  const inside = saved !== undefined
-    && saved.x >= work.x && saved.y >= work.y
-    && saved.x + size.width <= work.x + work.width && saved.y + size.height <= work.y + work.height;
-  if (inside) return { x: saved.x, y: saved.y, ...size };
-  return { x: Math.round(work.x + (work.width - size.width) / 2), y: work.y + work.height - size.height - 24, ...size };
+/** New bounds of the given size that keep the pill against its edge: it grows away from that edge, staying centred. */
+export function resizeAnchored(cur: Rect, size: Size, side: PillPosition = "bottom"): Rect {
+  const cx = cur.x + cur.width / 2, cy = cur.y + cur.height / 2;
+  switch (side) {
+    case "top": return { x: Math.round(cx - size.width / 2), y: cur.y, ...size };
+    case "left": return { x: cur.x, y: Math.round(cy - size.height / 2), ...size };
+    case "right": return { x: cur.x + cur.width - size.width, y: Math.round(cy - size.height / 2), ...size };
+    default: return { x: Math.round(cx - size.width / 2), y: cur.y + cur.height - size.height, ...size };
+  }
 }

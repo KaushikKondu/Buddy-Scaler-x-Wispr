@@ -31,6 +31,15 @@ describe("push-to-talk: hold Left Option alone", () => {
     expect(c.acceptsPillAudio()).toBe(false);
   });
 
+  it("the pill's cancel button ends the hold with nothing sent, even while the key is still held", () => {
+    c.keyEvent("leftOption", true);
+    now += 1_000; c.cancelHold();
+    expect(sent.at(-1)).toEqual({ type: "ptt", down: false, cancelled: true });
+    expect(c.acceptsPillAudio()).toBe(false);
+    c.keyEvent("leftOption", false); // letting go afterwards sends nothing more
+    expect(sent).toHaveLength(2);
+  });
+
   it("other keys do nothing", () => {
     c.keyEvent("rightOption", true); c.keyEvent("rightOption", false);
     c.keyEvent("leftCommand", true); c.keyEvent("leftCommand", false);
