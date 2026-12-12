@@ -3,7 +3,6 @@ import Box from "@mui/material/Box";
 import type { ServerMessage } from "@buddy/shared";
 import { role, alphaRole } from "../theme/theme";
 import { fonts, shape } from "../theme/tokens";
-import { Tag } from "../ui/Tag";
 import { encodeWav, toBase64 } from "../wav";
 import { startRecording, type Recording } from "./recorder";
 import { initialPill, pillReducer, type PillEvent } from "./state";
@@ -83,46 +82,55 @@ export function Pill() {
 
   const talking = state.phase === "listening";
   const click = () => ws.current?.send(JSON.stringify({ type: "ptt", down: !talking }));
+  // No transcript or replies on the pill (only "Working…"): what was heard and Buddy's answers are shown in the
+  // main window only. In LIVE mode the
+  // outline and the grip are red, so a real order is never placed from the pill unknowingly.
   const live = state.mode === "LIVE";
+  const accent = live ? role("error") : role("primary");
 
   return (
-    <Box ref={box} onClick={click} title={talking ? "Click to send" : "Hold Left Option, or click, to talk to Buddy. Drag the amber square to move."}
+    <Box ref={box} onClick={click} title={talking ? "Click to send" : "Hold Left Option, or click, to talk to Buddy. Drag the square to move."}
       sx={{
-        display: "inline-flex", flexDirection: "column", gap: 0.5, maxWidth: "26rem", p: "0.4rem 0.75rem",
-        borderRadius: state.phase === "reply" || state.phase === "error" ? shape.lg : shape.full,
-        bgcolor: role("surfaceContainerHigh"), color: role("onSurface"), cursor: "pointer", userSelect: "none",
-        border: `1px solid ${talking ? role("primary") : alphaRole("outlineVariant", 60)}`,
-        boxShadow: talking ? `0 0 18px ${alphaRole("primary", 35)}` : "none", transition: "border-color 150ms, box-shadow 150ms",
+        display: "inline-flex", alignItems: "center", gap: 0.75, p: "0.35rem 0.7rem",
+        borderRadius: shape.full, bgcolor: role("surfaceContainerHigh"), cursor: "pointer", userSelect: "none",
+        border: `1px solid ${talking || live ? accent : alphaRole("outlineVariant", 60)}`,
+        boxShadow: talking ? `0 0 18px color-mix(in srgb, ${accent} 35%, transparent)` : "none",
+        transition: "border-color 150ms, box-shadow 150ms",
       }}>
-      <Box sx={{ display: "flex", alignItems: "center", gap: 0.75 }}>
-        {/* The grip: drag here to move the pill (a drag area takes no clicks, so it is kept apart from click-to-talk). */}
-        <Box title="Drag to move" onClick={(e) => e.stopPropagation()}
-          sx={{ WebkitAppRegion: "drag", cursor: "grab", p: "0.3rem", m: "-0.3rem", flexShrink: 0, display: "flex" }}>
-          <Box sx={{ width: "0.7rem", height: "0.7rem", borderRadius: shape.xs, bgcolor: role("primary") }} />
-        </Box>
-        {talking ? <Bars level={level} />
-          : state.phase === "processing" ? <Box component="span" sx={{ font: `500 0.8rem ${fonts.mono}`, color: role("onSurfaceVariant") }}>Working…</Box>
-          : null}
-        <Tag tone={live ? "error" : "neutral"}>{state.mode}</Tag>
+      {/* The grip: drag here to move the pill (a drag area takes no clicks, so it is kept apart from click-to-talk). */}
+      <Box title="Drag to move" onClick={(e) => e.stopPropagation()}
+        sx={{ WebkitAppRegion: "drag", cursor: "grab", p: "0.3rem", m: "-0.3rem", flexShrink: 0, display: "flex" }}>
+        <Box sx={{ width: "0.6rem", height: "0.6rem", borderRadius: shape.xs, bgcolor: accent }} />
       </Box>
-      {state.phase === "reply" && (
-        <Box sx={{ display: "flex", flexDirection: "column", gap: 0.25, pb: 0.25 }}>
-          {state.heard && <Box sx={{ font: `400 0.75rem ${fonts.mono}`, color: role("onSurfaceVariant") }}>“{state.heard}”</Box>}
-          {state.replies.slice(-2).map((r, i) => <Box key={i} sx={{ fontSize: "0.85rem", lineHeight: 1.35 }}>{r}</Box>)}
-        </Box>
-      )}
-      {state.phase === "error" && <Box sx={{ fontSize: "0.8rem", color: role("error"), pb: 0.25 }}>{state.error}</Box>}
+      <Wave phase={state.phase} level={level} />
+      {state.phase === "processing" && <Box component="span" sx={{ font: `500 0.75rem ${fonts.mono}`, color: role("onSurfaceVariant"), pr: 0.25 }}>Working…</Box>}
     </Box>
   );
 }
 
-/** Five amber bars following the mic level. */
-function Bars({ level }: { level: number }) {
-  const shape5 = [0.5, 0.8, 1, 0.8, 0.5];
+/** Relative height of each bar: tallest in the middle, like a voice. */
+const ENVELOPE = [0.35, 0.55, 0.75, 0.9, 1, 0.9, 0.75, 0.55, 0.35];
+
+/**
+ * The voice wave. Listening: the bars follow the mic. Working: they ripple. Idle: low and still. A microphone
+ * problem: red for a moment.
+ */
+function Wave({ phase, level }: { phase: string; level: number }) {
+  const listening = phase === "listening";
+  const working = phase === "processing";
+  const color = phase === "error" ? role("error") : listening || working ? role("primary") : alphaRole("onSurfaceVariant", 45);
   return (
-    <Box sx={{ display: "flex", alignItems: "center", gap: "3px", height: "1rem" }}>
-      {shape5.map((k, i) => (
-        <Box key={i} sx={{ width: "3px", borderRadius: "2px", bgcolor: role("primary"), height: `${Math.max(15, Math.round(level * k * 100))}%`, transition: "height 80ms linear" }} />
+    <Box sx={{
+      display: "flex", alignItems: "center", gap: "3px", height: "1.1rem",
+      "@keyframes buddyRipple": { "0%, 100%": { transform: "scaleY(0.35)" }, "50%": { transform: "scaleY(1)" } },
+    }}>
+      {ENVELOPE.map((k, i) => (
+        <Box key={i} sx={{
+          width: "3px", borderRadius: "2px", bgcolor: color,
+          height: listening ? `${Math.max(14, Math.round(Math.min(1, level * 1.4) * k * 100))}%` : working ? `${Math.round(k * 70)}%` : "14%",
+          transition: "height 80ms linear, background-color 150ms",
+          animation: working ? `buddyRipple 900ms ease-in-out ${i * 80}ms infinite` : "none",
+        }} />
       ))}
     </Box>
   );
