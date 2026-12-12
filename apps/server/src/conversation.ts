@@ -448,7 +448,7 @@ export class Conversation {
       case "QUERY": return this.answerQuery(d);
       case "CANCEL": return this.cancelFlow(d);
       case "SET_SL": return this.stopLossFlow(d);
-      case "EXIT": return d.allPositions ? this.exitAll() : this.exitFlow(d);
+      case "EXIT": return d.allPositions ? this.exitAll() : d.allOfInstrument ? this.exitAllOf(d) : this.exitFlow(this.strikeFromNumber(d));
       case "MODIFY": return this.modifyFlow(d);
       case "SELL": {
         // "sell my nifty call", "sell it": selling something you hold is a square-off, done at once.
@@ -534,16 +534,43 @@ export class Conversation {
   }
 
   /** Finds the position a command refers to: by spoken instrument, by context, or the only open one. */
+  /** Open positions in the named instrument, narrowed by call/put, futures and strike when those were said. */
+  private matchingPositions(d: ParsedIntent, open: Position[]): Position[] {
+    const m = this.d.resolver().matchUnderlying(d.instrumentText ?? "");
+    const symbol = "symbol" in m ? m.symbol : undefined;
+    let hits = open.filter((p) => symbol && (p.tradingsymbol === symbol || p.tradingsymbol.startsWith(symbol)));
+    if (d.optionType) hits = hits.filter((p) => p.tradingsymbol.endsWith(d.optionType!));
+    else if (d.kind === "FUT") hits = hits.filter((p) => p.tradingsymbol.endsWith("FUT"));
+    else if (d.kind === "OPT") hits = hits.filter((p) => /(CE|PE)$/.test(p.tradingsymbol));
+    if (d.strike !== undefined) hits = hits.filter((p) => p.tradingsymbol.includes(String(d.strike)));
+    return hits;
+  }
+
+  /**
+   * "25000, nifty, position square off": for an index, a bare strike-sized number is the strike, not a quantity
+   * (the same rule orders use), so it picks the position and never becomes the amount to sell.
+   */
+  private strikeFromNumber(d: ParsedIntent): ParsedIntent {
+    if (!d.instrumentText || d.strike !== undefined || d.unit !== undefined || d.quantity === undefined) return d;
+    if (d.quantity < 1000 || d.quantity % 50 !== 0) return d;
+    const m = this.d.resolver().matchUnderlying(d.instrumentText);
+    if (!("symbol" in m) || !FNO_INDICES.includes(m.symbol)) return d;
+    return { ...d, strike: d.quantity, quantity: undefined, kind: d.kind ?? "OPT" };
+  }
+
+  /** "nifty ke dono / saari positions square off kar do": every open position in that instrument, at market. */
+  private async exitAllOf(d: ParsedIntent) {
+    const open = (await this.d.snapshot()).positions.filter((p) => p.quantity !== 0);
+    const hits = this.matchingPositions(d, open);
+    if (hits.length === 0) { this.reset(); return this.reply(`I don't see an open ${d.instrumentText?.toUpperCase()} position.`, "completed"); }
+    if (hits.length === 1) return this.exitFlow({ ...d, allOfInstrument: undefined }, hits[0]);
+    return this.exitAll(hits);
+  }
+
   private async targetPosition(d: ParsedIntent): Promise<{ pos?: Position; inferred: boolean; ask?: Ask }> {
     const open = (await this.d.snapshot()).positions.filter((p) => p.quantity !== 0);
     if (d.instrumentText && !d.reference) {
-      const m = this.d.resolver().matchUnderlying(d.instrumentText);
-      const symbol = "symbol" in m ? m.symbol : undefined;
-      let hits = open.filter((p) => symbol && (p.tradingsymbol === symbol || p.tradingsymbol.startsWith(symbol)));
-      if (d.optionType) hits = hits.filter((p) => p.tradingsymbol.endsWith(d.optionType!));
-      else if (d.kind === "FUT") hits = hits.filter((p) => p.tradingsymbol.endsWith("FUT"));
-      else if (d.kind === "OPT") hits = hits.filter((p) => /(CE|PE)$/.test(p.tradingsymbol));
-      if (d.strike !== undefined) hits = hits.filter((p) => p.tradingsymbol.includes(String(d.strike)));
+      const hits = this.matchingPositions(d, open);
       if (hits.length === 1) return { pos: hits[0], inferred: false };
       if (hits.length > 1) return { inferred: false, ask: { slot: "position", question: `Which position: ${hits.map((h) => h.tradingsymbol).join(", or ")}?`, options: hits.map((h) => ({ label: h.tradingsymbol, value: h.tradingsymbol })) } };
       return { inferred: false };
@@ -633,9 +660,10 @@ export class Conversation {
   }
 
   /** "square off all" / "sab nikal do": one market order per open position, sent together. */
-  private async exitAll() {
+  /** Squares off every open position, or just the given ones ("nifty ke dono positions"). */
+  private async exitAll(only?: Position[]) {
     const { positions, margins } = await this.d.snapshot();
-    const open = positions.filter((p) => p.quantity !== 0);
+    const open = only ?? positions.filter((p) => p.quantity !== 0);
     this.reset();
     if (!open.length) return this.reply("You have no open positions.", "completed");
     if (this.d.mode() === "LIVE") {

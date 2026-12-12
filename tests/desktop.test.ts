@@ -107,11 +107,11 @@ describe("floating pill position", () => {
   it("top: top-centre, 24 px below the top of the work area", () => {
     expect(pillBounds(work, size, "top")).toEqual({ x: 540, y: 25 + 24, width: 360, height: 140 });
   });
-  it("left: left-centre, 24 px from the left edge", () => {
-    expect(pillBounds(work, size, "left")).toEqual({ x: 24, y: 25 + 355, width: 360, height: 140 });
+  it("left: left-centre, hugging the edge (8 px), like Wispr Flow", () => {
+    expect(pillBounds(work, size, "left")).toEqual({ x: 8, y: 25 + 355, width: 360, height: 140 });
   });
-  it("right: right-centre, 24 px from the right edge", () => {
-    expect(pillBounds(work, size, "right")).toEqual({ x: 1440 - 360 - 24, y: 25 + 355, width: 360, height: 140 });
+  it("right: right-centre, hugging the edge (8 px)", () => {
+    expect(pillBounds(work, size, "right")).toEqual({ x: 1440 - 360 - 8, y: 25 + 355, width: 360, height: 140 });
   });
 });
 
@@ -128,17 +128,19 @@ describe("links Buddy may open outside the app", () => {
   });
 });
 
-import { resizeAnchored } from "../apps/desktop/src/pill-layout.js";
+import { repin } from "../apps/desktop/src/pill-layout.js";
 
-describe("pill window follows the pill's size", () => {
-  it("grows up and out from the same bottom-centre point", () => {
-    expect(resizeAnchored({ x: 640, y: 800, width: 160, height: 44 }, { width: 360, height: 120 })).toEqual({ x: 540, y: 724, width: 360, height: 120 });
+describe("the pill stays pinned to its side", () => {
+  const work = { x: 0, y: 33, width: 1470, height: 923 };
+  it("pushed off its spot (Stage Manager moved it 226 pt right), it goes back to the edge", () => {
+    expect(repin({ x: 234, y: 452, width: 27, height: 86 }, work, "left")).toEqual({ x: 8, y: 452, width: 27, height: 86 });
   });
-  it("on the other sides it grows away from its edge, keeping that edge's centre", () => {
-    const cur = { x: 640, y: 100, width: 160, height: 44 }, size = { width: 360, height: 120 };
-    expect(resizeAnchored(cur, size, "top")).toEqual({ x: 540, y: 100, width: 360, height: 120 });
-    expect(resizeAnchored(cur, size, "left")).toEqual({ x: 640, y: 62, width: 360, height: 120 });
-    expect(resizeAnchored(cur, size, "right")).toEqual({ x: 440, y: 62, width: 360, height: 120 });
+  it("after a size change it is centred on its side again (grows away from the edge)", () => {
+    expect(repin({ x: 8, y: 473, width: 160, height: 44 }, work, "left", { width: 27, height: 86 })).toEqual({ x: 8, y: 452, width: 27, height: 86 });
+    expect(repin({ x: 655, y: 864, width: 160, height: 44 }, work, "bottom", { width: 360, height: 120 })).toEqual({ x: 555, y: 33 + 923 - 120 - 24, width: 360, height: 120 });
+  });
+  it("already in place: nothing to do (so pinning never loops)", () => {
+    expect(repin({ x: 8, y: 452, width: 27, height: 86 }, work, "left")).toBeNull();
   });
 });
 

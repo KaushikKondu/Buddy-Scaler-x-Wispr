@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { initialPill, pillReducer, type PillState } from "../apps/web/src/pill/state.js";
+import { initialPill, pillReducer, pillSide, type PillState } from "../apps/web/src/pill/state.js";
 
 describe("pill display state", () => {
   const run = (events: Parameters<typeof pillReducer>[1][], at = 0, start: PillState = initialPill) =>
@@ -47,5 +47,17 @@ describe("pill display state", () => {
 
   it("always shows the trading mode", () => {
     for (const s of [run([{ type: "health", mode: "LIVE" }]), run([{ type: "health", mode: "LIVE" }, { type: "ptt-down" }])]) expect(s.mode).toBe("LIVE");
+  });
+});
+
+describe("pill orientation", () => {
+  it("stands upright on the left and right, lies flat at the top and bottom", () => {
+    expect(pillSide("?side=left")).toEqual({ side: "left", vertical: true });
+    expect(pillSide("?side=right")).toEqual({ side: "right", vertical: true });
+    expect(pillSide("?side=top")).toEqual({ side: "top", vertical: false });
+    expect(pillSide("?side=bottom")).toEqual({ side: "bottom", vertical: false });
+  });
+  it("anything else is the default: flat at the bottom", () => {
+    for (const q of ["", "?side=middle", "?x=1"]) expect(pillSide(q)).toEqual({ side: "bottom", vertical: false });
   });
 });

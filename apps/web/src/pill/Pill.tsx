@@ -7,7 +7,10 @@ import { role, alphaRole } from "../theme/theme";
 import { fonts, shape } from "../theme/tokens";
 import { encodeWav, toBase64 } from "../wav";
 import { startRecording, type Recording } from "./recorder";
-import { initialPill, pillReducer, type PillEvent } from "./state";
+import { initialPill, pillReducer, pillSide, type PillEvent } from "./state";
+
+/** Upright on the left and right of the screen, flat at the top and bottom (set by the desktop app in the URL). */
+const { vertical } = pillSide(location.search);
 
 /** Clips shorter than this are taps, not speech (the engine cancels such holds too). */
 const MIN_SAMPLES = 16000 * 0.25;
@@ -19,6 +22,8 @@ const MIN_SAMPLES = 16000 * 0.25;
 export function Pill() {
   const [state, dispatchAt] = useReducer((s: typeof initialPill, e: PillEvent) => pillReducer(s, e, Date.now()), initialPill);
   const [level, setLevel] = useState(0);
+  /** The live mic is on (double-tap): the main window listens and runs each command; the pill shows it and can stop it. */
+  const [liveMic, setLiveMic] = useState(false);
   const ws = useRef<WebSocket | null>(null);
   const rec = useRef<Promise<Recording> | null>(null);
   const box = useRef<HTMLDivElement | null>(null);
@@ -35,6 +40,7 @@ export function Pill() {
       sock.onmessage = (ev) => {
         const m = JSON.parse(ev.data as string) as ServerMessage;
         if (m.type === "ptt") onPtt(m.down, !!m.cancelled);
+        else if (m.type === "liveMic") setLiveMic(m.on);
         else if (m.type === "transcript" && m.source === "voice") dispatchAt({ type: "transcript", text: m.text });
         else if (m.type === "reply") dispatchAt({ type: "reply", text: m.text });
         else if (m.type === "health") dispatchAt({ type: "health", mode: m.health.mode });
@@ -87,6 +93,8 @@ export function Pill() {
   const click = () => send({ type: "ptt", down: !talking });
   // While listening: ✕ throws the recording away (nothing reaches Buddy), ✓ sends it now, like letting go of the key.
   const cancel = () => send({ type: "ptt", down: false, cancel: true });
+  const stopLiveMic = () => send({ type: "liveMic", on: false });
+  const on = talking || liveMic;
   const finish = () => send({ type: "ptt", down: false });
   // No transcript or replies on the pill (only "Working…"): what was heard and Buddy's answers are shown in the
   // main window only. In LIVE mode the
@@ -95,23 +103,22 @@ export function Pill() {
   const accent = live ? role("error") : role("primary");
 
   return (
-    <Box ref={box} onClick={click} title={talking ? "Click to send" : "Hold Left Option, or click, to talk to Buddy. Drag the square to move."}
+    <Box ref={box} onClick={click} title={talking ? "Click to send" : "Hold Left Option to talk, or double-tap it for the live mic. Move the pill in Settings → Voice."}
       sx={{
-        display: "inline-flex", alignItems: "center", gap: 0.75, p: "0.35rem 0.7rem",
+        display: "inline-flex", flexDirection: vertical ? "column" : "row", alignItems: "center", gap: 0.75,
+        p: vertical ? "0.7rem 0.35rem" : "0.35rem 0.7rem",
         borderRadius: shape.full, bgcolor: role("surfaceContainerHigh"), cursor: "pointer", userSelect: "none",
-        border: `1px solid ${talking || live ? accent : alphaRole("outlineVariant", 60)}`,
-        boxShadow: talking ? `0 0 18px color-mix(in srgb, ${accent} 35%, transparent)` : "none",
+        border: `1px solid ${on || live ? accent : alphaRole("outlineVariant", 60)}`,
+        boxShadow: on ? `0 0 18px color-mix(in srgb, ${accent} 35%, transparent)` : "none",
         transition: "border-color 150ms, box-shadow 150ms",
       }}>
-      {/* The grip: drag here to move the pill (a drag area takes no clicks, so it is kept apart from click-to-talk). */}
-      <Box title="Drag to move" onClick={(e) => e.stopPropagation()}
-        sx={{ WebkitAppRegion: "drag", cursor: "grab", p: "0.3rem", m: "-0.3rem", flexShrink: 0, display: "flex" }}>
-        <Box sx={{ width: "0.6rem", height: "0.6rem", borderRadius: shape.xs, bgcolor: accent }} />
-      </Box>
+      {/* Buddy's amber square (red in LIVE). The pill is pinned to the side chosen in Settings → Voice. */}
+      <Box sx={{ width: "0.6rem", height: "0.6rem", borderRadius: shape.xs, bgcolor: accent, flexShrink: 0 }} />
       {talking && <PillButton label="Cancel: nothing is sent" tone="cancel" onPress={cancel}><CloseRounded sx={{ fontSize: "0.9rem" }} /></PillButton>}
-      <Wave phase={state.phase} level={level} />
+      {!talking && liveMic && <PillButton label="Stop listening (live mic off)" tone="cancel" onPress={stopLiveMic}><CloseRounded sx={{ fontSize: "0.9rem" }} /></PillButton>}
+      <Wave phase={!talking && liveMic && state.phase !== "processing" ? "live" : state.phase} level={level} vertical={vertical} />
       {talking && <PillButton label="Finish and send" tone="send" onPress={finish}><CheckRounded sx={{ fontSize: "0.9rem" }} /></PillButton>}
-      {state.phase === "processing" && <Box component="span" sx={{ font: `500 0.75rem ${fonts.mono}`, color: role("onSurfaceVariant"), pr: 0.25 }}>Working…</Box>}
+      {state.phase === "processing" && !vertical && <Box component="span" sx={{ font: `500 0.75rem ${fonts.mono}`, color: role("onSurfaceVariant"), pr: 0.25 }}>Working…</Box>}
     </Box>
   );
 }
@@ -140,21 +147,27 @@ const ENVELOPE = [0.35, 0.55, 0.75, 0.9, 1, 0.9, 0.75, 0.55, 0.35];
  * The voice wave. Listening: the bars follow the mic. Working: they ripple. Idle: low and still. A microphone
  * problem: red for a moment.
  */
-function Wave({ phase, level }: { phase: string; level: number }) {
+function Wave({ phase, level, vertical }: { phase: string; level: number; vertical: boolean }) {
   const listening = phase === "listening";
   const working = phase === "processing";
-  const color = phase === "error" ? role("error") : listening || working ? role("primary") : alphaRole("onSurfaceVariant", 45);
+  const liveMic = phase === "live"; // a slow ripple: listening all the time, each command runs as it is said
+  const color = phase === "error" ? role("error") : listening || working || liveMic ? role("primary") : alphaRole("onSurfaceVariant", 45);
+  // Upright pill: the bars lie sideways and grow in width; flat pill: they stand and grow in height.
+  const extent = (k: number) => listening ? `${Math.max(14, Math.round(Math.min(1, level * 1.4) * k * 100))}%` : working ? `${Math.round(k * 70)}%` : "14%";
+  const axis = vertical ? "X" : "Y";
   return (
     <Box sx={{
-      display: "flex", alignItems: "center", gap: "3px", height: "1.1rem",
-      "@keyframes buddyRipple": { "0%, 100%": { transform: "scaleY(0.35)" }, "50%": { transform: "scaleY(1)" } },
+      display: "flex", flexDirection: vertical ? "column" : "row", alignItems: "center", gap: "3px",
+      ...(vertical ? { width: "1.1rem" } : { height: "1.1rem" }),
+      [`@keyframes buddyRipple${axis}`]: { "0%, 100%": { transform: `scale${axis}(0.35)` }, "50%": { transform: `scale${axis}(1)` } },
     }}>
       {ENVELOPE.map((k, i) => (
         <Box key={i} sx={{
-          width: "3px", borderRadius: "2px", bgcolor: color,
-          height: listening ? `${Math.max(14, Math.round(Math.min(1, level * 1.4) * k * 100))}%` : working ? `${Math.round(k * 70)}%` : "14%",
-          transition: "height 80ms linear, background-color 150ms",
-          animation: working ? `buddyRipple 900ms ease-in-out ${i * 80}ms infinite` : "none",
+          borderRadius: "2px", bgcolor: color,
+          ...(vertical ? { height: "3px", width: extent(k), transition: "width 80ms linear, background-color 150ms" }
+            : { width: "3px", height: extent(k), transition: "height 80ms linear, background-color 150ms" }),
+          animation: working ? `buddyRipple${axis} 900ms ease-in-out ${i * 80}ms infinite`
+            : liveMic ? `buddyRipple${axis} 1800ms ease-in-out ${i * 140}ms infinite` : "none",
         }} />
       ))}
     </Box>

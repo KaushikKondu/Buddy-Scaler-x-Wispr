@@ -24,6 +24,7 @@ const MISHEARINGS: Array<[RegExp, string]> = [
   [/\bnifty 50\b/g, "nifty"],
   [/\bstop ?loss\b/g, "sl"],
   [/\bsquare of\b/g, "square off"], // "Square of all the positions"
+  [/\b(?:2|two|do) no (?=positions?\b)/g, "dono "], // "nifty ka 2 no position" = dono (both)
   [/\bsquare ?off\b/g, "exit"],
   [/\bsell off\b/g, "exit"],
   [/\bsell (it|that|this|them|everything|all) off\b/g, "exit $1"],

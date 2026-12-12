@@ -35,3 +35,11 @@ export function pillReducer(s: PillState, e: PillEvent, now: number): PillState 
     case "tick": return (s.phase === "reply" || s.phase === "error" || s.phase === "processing") && s.until !== undefined && now > s.until ? { phase: "idle", replies: [], mode: s.mode } : s;
   }
 }
+
+export type PillSide = "bottom" | "top" | "left" | "right";
+/** The pill page is opened as pill.html?side=…: upright on the left and right, flat at the top and bottom. */
+export function pillSide(search: string): { side: PillSide; vertical: boolean } {
+  const s = new URLSearchParams(search).get("side");
+  const side: PillSide = s === "top" || s === "left" || s === "right" ? s : "bottom";
+  return { side, vertical: side === "left" || side === "right" };
+}

@@ -86,7 +86,7 @@ function TalkKeySettings() {
   return (
     <>
       <FormControlLabel control={<Switch checked={pill ?? true} disabled={pill === null} onChange={(e) => toggle(e.target.checked)} />} label="Floating pill" />
-      <Lead>Hold <b>Left Option</b> on its own, speak, and let go: Buddy hears you from any app, through the pill. While it listens, ✕ cancels (nothing is sent) and ✓ sends. Left Option with any other key is typing, and is ignored.</Lead>
+      <Lead>Hold <b>Left Option</b> on its own, speak, and let go: Buddy hears you from any app, through the pill. <b>Double-tap</b> it for the live mic: Buddy keeps listening and runs each command as soon as you finish saying it, until you tap it once more or click ✕ on the pill. While you hold it, ✕ cancels (nothing is sent) and ✓ sends. Left Option with any other key is typing, and is ignored.</Lead>
       <TextField select label="Pill position" value={position} disabled={pill === null || pill === false} onChange={(e) => move(e.target.value as PillPosition)}>
         <MenuItem value="bottom">Bottom centre</MenuItem>
         <MenuItem value="top">Top centre</MenuItem>
