@@ -133,6 +133,17 @@ describe("push-to-talk in the engine", () => {
     expect(audit().some((e) => e.event === "stt")).toBe(false);
   });
 
+  it("live mic: double-tap tells every window, the pill's ✕ turns it off, the main window's mic switch is mirrored", async () => {
+    ctx.talk.keyEvent("leftOption", true); await sleep(50); ctx.talk.keyEvent("leftOption", false);
+    await sleep(100);
+    ctx.talk.keyEvent("leftOption", true); await sleep(50); ctx.talk.keyEvent("leftOption", false);
+    await waitFor(() => got.some((m) => m.type === "liveMic" && m.on));
+    send({ type: "liveMic", on: false });
+    await waitFor(() => got.some((m) => m.type === "liveMic" && !m.on));
+    send({ type: "mic", on: true });
+    await waitFor(() => got.filter((m) => m.type === "liveMic" && m.on).length === 2);
+  });
+
   it("the pill can be turned off: it is hidden and the key does nothing", async () => {
     await waitFor(() => pills.length > 0);
     expect(pills.at(-1)).toBe(true);

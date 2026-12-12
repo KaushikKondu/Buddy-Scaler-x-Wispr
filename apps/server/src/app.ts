@@ -763,7 +763,8 @@ export async function buildApp(opts: AppOptions = {}): Promise<{ app: FastifyIns
             break;
           }
           case "speaking": ptt.setSpeaking(!!msg.speaking); break;
-          case "mic": if (!msg.on) { conversation.micOff(); send({ type: "state", state: "idle" }); } else send({ type: "state", state: "listening" }); break;
+          case "liveMic": ptt.setLiveMic(!!msg.on); break;
+          case "mic": ptt.setLiveMic(!!msg.on); if (!msg.on) { conversation.micOff(); send({ type: "state", state: "idle" }); } else send({ type: "state", state: "listening" }); break;
         }
       } catch (e) {
         app.log.error(e);

@@ -134,3 +134,54 @@ describe("push-to-talk: hold Left Option alone", () => {
     expect(sent).toEqual([{ type: "ptt", down: true }]);
   });
 });
+
+describe("live mic: double-tap the talk key, Buddy keeps listening and runs each command", () => {
+  let now = 0;
+  let sent: ServerMessage[];
+  let c: TalkKeyController;
+  const tap = () => { c.keyEvent("leftOption", true); now += 100; c.keyEvent("leftOption", false); };
+  const doubleTap = () => { tap(); now += 150; tap(); };
+  const live = () => sent.filter((m) => m.type === "liveMic");
+  beforeEach(() => { now = 0; sent = []; c = new TalkKeyController({ key: () => "leftOption", send: (m) => sent.push(m), now: () => now }); });
+
+  it("two quick taps turn the live mic on; it stays on (no time limit) and no push-to-talk hold is left open", () => {
+    doubleTap();
+    expect(live()).toEqual([{ type: "liveMic", on: true }]);
+    expect(c.active()).toBe(false);
+    expect(c.liveMicOn()).toBe(true);
+    now += 30 * 60_000; c.tick();
+    expect(c.liveMicOn()).toBe(true);
+  });
+
+  it("one tap turns it off", () => {
+    doubleTap(); now += 5_000; tap();
+    expect(live().at(-1)).toEqual({ type: "liveMic", on: false });
+    expect(c.liveMicOn()).toBe(false);
+  });
+
+  it("holding the key while it is on is still push-to-talk, and the live mic stays on", () => {
+    doubleTap(); now += 5_000;
+    c.keyEvent("leftOption", true); now += 2_000; c.keyEvent("leftOption", false);
+    expect(sent.at(-1)).toEqual({ type: "ptt", down: false });
+    expect(c.liveMicOn()).toBe(true);
+  });
+
+  it("the main window's own mic switch keeps it in step (the pill shows it), without echoing changes back", () => {
+    c.setLiveMic(true); c.setLiveMic(true);
+    expect(live()).toEqual([{ type: "liveMic", on: true }]);
+    c.setLiveMic(false);
+    expect(live().at(-1)).toEqual({ type: "liveMic", on: false });
+  });
+
+  it("taps too far apart are just two taps", () => {
+    tap(); now += 600; tap();
+    expect(live()).toEqual([]);
+  });
+
+  it("a tap then a hold is ordinary push-to-talk", () => {
+    tap(); now += 150;
+    c.keyEvent("leftOption", true); now += 2_000; c.keyEvent("leftOption", false);
+    expect(sent.at(-1)).toEqual({ type: "ptt", down: false });
+    expect(live()).toEqual([]);
+  });
+});

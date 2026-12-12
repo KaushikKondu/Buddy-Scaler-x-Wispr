@@ -34,6 +34,7 @@ let engine: UtilityProcess | null = null;
 let whisper: ChildProcess | null = null;
 let win: BrowserWindow | null = null;
 let pill: BrowserWindow | null = null;
+let pillSideOf: { current: PillPosition } = { current: "bottom" };
 let keyHelper: { stop(): void } | null = null;
 /** The engine says whether the pill should show (signed in and turned on); applied once the main window is up. */
 let pillWanted = false;
@@ -51,10 +52,10 @@ function fileConfig(): { accountsUrl?: unknown } | null {
 /** Shows or hides the floating pill to match what the engine wants, on the side chosen in Settings. */
 function applyPill(moved = false) {
   if (pillWanted && pillOrigin && !pill) {
-    pill = createPill(pillOrigin, pillSide);
+    ({ pill, sideOf: pillSideOf } = createPill(pillOrigin, pillSide));
     pill.on("closed", () => { pill = null; });
-  } else if (pillWanted && pill && moved) {
-    placePill(pill, pillSide);
+  } else if (pillWanted && pill && moved && pillOrigin) {
+    placePill(pill, pillOrigin, pillSide, pillSideOf);
   } else if (!pillWanted && pill) {
     pill.destroy();
     pill = null;
@@ -201,9 +202,9 @@ function lockPermissions(origin: string) {
 
 async function createWindow(origin: string) {
   win = new BrowserWindow({
-    width: 1600, height: 1000, minWidth: 1100, minHeight: 700, show: false,
+    width: 1600, height: 1000, minHeight: 700, show: false, // no minimum width: Buddy fits half a laptop screen (Split View)
     backgroundColor: "#0b0b0b", title: "Buddy",
-    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true },
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, backgroundThrottling: false }, // the live mic keeps listening behind other apps
   });
   win.once("ready-to-show", () => win?.show());
   // Links that open new windows go to the system browser; only https.

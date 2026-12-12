@@ -8,8 +8,10 @@ export const MAX_HOLD_MS = 30_000;
 export const GUARD_MS = 1_500;
 /** The pill's recording arrives shortly after the release; later than this it isn't for this hold. */
 export const PILL_AUDIO_MS = 5_000;
+/** Two taps this close together (release to press) switch the live mic on, like Wispr Flow's hands-free mode. */
+export const DOUBLE_TAP_MS = 400;
 
-type Hold = { startedAt: number; bargeIn: boolean };
+type Hold = { startedAt: number; bargeIn: boolean; secondTap?: boolean };
 
 /**
  * Push-to-talk state for the desktop app, kept in the engine. The key helper reports modifier keys; only a hold of
@@ -18,6 +20,9 @@ type Hold = { startedAt: number; bargeIn: boolean };
  */
 export class TalkKeyController {
   private hold: Hold | null = null;
+  private lastTapAt = -Infinity;
+  /** The live mic (the main window's always-on mic): each command runs as soon as it is said, until switched off. */
+  private liveMic = false;
   private endedAt = -Infinity;
   private lastOk = false;
   private lastBargeIn = false;
@@ -28,11 +33,22 @@ export class TalkKeyController {
     this.now = o.now ?? Date.now;
   }
 
+  /**
+   * The talk key: hold = push-to-talk (also while the live mic is on). Double-tap = live mic on; one tap = off.
+   */
   keyEvent(key: TalkKeyName, down: boolean) {
-    if (key === this.o.key()) { down ? this.start() : this.finish(); return; }
+    if (key === this.o.key()) { down ? this.talkKeyDown() : this.talkKeyUp(); return; }
     if (down && this.hold) this.cancel(); // a chord: the talk key isn't held alone
   }
   chord() { if (this.hold) this.cancel(); }
+  /** The live mic changed (double-tap, the pill's ✕, or the main window's mic switch): every window is told once. */
+  setLiveMic(on: boolean) {
+    if (on === this.liveMic) return;
+    if (on && this.o.enabled && !this.o.enabled()) return;
+    this.liveMic = on;
+    this.o.send({ type: "liveMic", on });
+  }
+  liveMicOn() { return this.liveMic; }
   click(down: boolean) { down ? this.start() : this.finish(); }
   helperGone() { if (this.hold) this.cancel(); }
   /** The pill's ✕: drop this hold; nothing is sent, even if the key is still held (its release then does nothing). */
@@ -47,6 +63,24 @@ export class TalkKeyController {
   takePillAudio() { const ok = this.acceptsPillAudio(); this.lastOk = false; return ok; }
   bargeIn() { return this.lastBargeIn; }
 
+  private talkKeyDown() {
+    const secondTap = !this.liveMic && this.now() - this.lastTapAt < DOUBLE_TAP_MS;
+    this.lastTapAt = -Infinity;
+    this.start(); // a tap or a hold? Known only at the release
+    if (this.hold && secondTap) this.hold.secondTap = true;
+  }
+  private talkKeyUp() {
+    const h = this.hold;
+    if (!h) return;
+    if (this.now() - h.startedAt < MIN_HOLD_MS) {
+      this.cancel();
+      if (h.secondTap) this.setLiveMic(true); // double-tap: live mic on
+      else if (this.liveMic) this.setLiveMic(false); // one tap while it is on: off
+      else this.lastTapAt = this.now();
+      return;
+    }
+    this.finish(); // a hold, even right after a tap: push-to-talk
+  }
   private start() {
     if (this.hold || (this.o.enabled && !this.o.enabled())) return;
     this.hold = { startedAt: this.now(), bargeIn: this.speaking };

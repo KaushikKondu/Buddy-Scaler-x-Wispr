@@ -1,6 +1,6 @@
 import type { ClientMessage, ServerMessage } from "@buddy/shared";
 import { useBuddy } from "./store";
-import { onPtt, speak } from "./audio";
+import { micOff, micOn, onPtt, speak } from "./audio";
 
 let ws: WebSocket | null = null;
 let retry = 0;
@@ -55,6 +55,11 @@ function handle(m: ServerMessage) {
     case "pnl": s.set({ pnl: { realised: m.realised, unrealised: m.unrealised, total: m.total, margins: m.margins }, lastDataAt: Date.now() }); break;
     case "account": s.set({ account: m.account }); break;
     case "ptt": onPtt(m.down); break;
+    // Live mic (double-tap the talk key, or the pill's ✕): this window's always-on mic, switched on or off from anywhere.
+    case "liveMic":
+      if (m.on && !s.micOn) void micOn().then(() => { if (!useBuddy.getState().micOn) send({ type: "mic", on: false }); });
+      else if (!m.on && s.micOn) micOff();
+      break;
     case "health": s.set({ health: m.health, lastHealthAt: Date.now(), ...(m.health.killSwitch !== undefined ? { killSwitch: m.health.killSwitch } : {}) }); break;
     case "risk": s.set({ risk: m.settings, dailyLossUsed: m.dailyLossUsed }); break;
     case "ticks": {

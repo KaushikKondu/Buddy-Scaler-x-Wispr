@@ -40,6 +40,7 @@ export interface ParsedIntent {
   slToCost?: boolean;
   fraction?: number; // "aadha" = 0.5
   allPositions?: boolean; // "square off all", "sab nikal do"
+  allOfInstrument?: boolean; // "nifty ke dono / saari positions square off": every open position in that instrument
   stopLoss?: boolean; // "cancel the stop loss": the command is about the stop-loss order
   reference?: boolean; // "it", "that", "isko", "add" (more of the same)
   /** The instrument wasn't said: Buddy took the last one from the conversation, so the order is read back for "confirm". */
@@ -236,7 +237,9 @@ export type ServerMessage =
    * Push-to-talk (desktop): the talk key went down or up, or the pill was clicked. The pill records while down;
    * the main window pauses its own mic. `cancelled`: discard the recording. `bargeIn`: started while Buddy spoke.
    */
-  | { type: "ptt"; down: boolean; cancelled?: boolean; bargeIn?: boolean };
+  | { type: "ptt"; down: boolean; cancelled?: boolean; bargeIn?: boolean }
+  /** The live mic (double-tap the talk key): the main window's always-on mic, each command run as it is said. */
+  | { type: "liveMic"; on: boolean };
 
 /** Modifier keys the desktop key helper reports; one of them is the push-to-talk key. */
 /** Where the floating pill sits: the centre of that side of the screen. */
@@ -254,6 +257,8 @@ export type ClientMessage =
   | { type: "audio"; wavBase64: string; bargeIn?: boolean; source?: "pill" }
   /** The pill was clicked to start or stop talking (works like holding the talk key). */
   | { type: "ptt"; down: boolean; cancel?: boolean }
+  /** The pill's ✕ while the live mic is on: switch it off. */
+  | { type: "liveMic"; on: boolean }
   /** The pill's visible size in px, so its window can match it (transparent window areas aren't click-through). */
   | { type: "pillSize"; width: number; height: number }
   | { type: "confirm" }

@@ -476,3 +476,36 @@ describe("follow-ups, as said in the 12 Dec afternoon session", () => {
     expect(await say("5 lot aur add kardo.")).toMatch(/5 lots \(375 quantity\) of NIFTY 24500 CE.*Say confirm/);
   });
 });
+
+describe("square off every position in one instrument", () => {
+  const open = async () => ((await state()).positions as Array<{ tradingsymbol: string; quantity: number }>).filter((p) => p.quantity !== 0).map((p) => p.tradingsymbol).sort();
+  const setup = async () => {
+    expect(await say("buy nifty 25000 call 2 lots")).toMatch(/Bought 150 NIFTY 25000 CE/);
+    expect(await say("buy nifty 24600 call 2 lots")).toMatch(/Bought 150 NIFTY 24600 CE/);
+    expect(await say("buy 10 shares of reliance")).toMatch(/Bought 10 RELIANCE/);
+  };
+  for (const said of [
+    "Nifty ke dono positions square off kar do",
+    "Nifty ke saari positions square off kar do",
+    "Nifty ke all positions square off kar do",
+    "nifty ka 2 no position square off kar do.", // speech-to-text wrote "dono" as "2 no"
+    "square off both nifty positions",
+  ]) {
+    it(`"${said}" closes both NIFTY positions and nothing else`, async () => {
+      await setup();
+      expect(await say(said)).toMatch(/Squaring off 2 positions/);
+      expect(await open()).toEqual(["RELIANCE"]);
+    });
+  }
+
+  it("'25000, nifty, position square off kardo' closes the 25000 one (a strike-sized number is the strike)", async () => {
+    await setup();
+    expect(await say("25000, nifty, position square off kardo.")).toMatch(/Sold 150 NIFTY 25000 CE/);
+    expect((await open()).filter((s) => s.startsWith("NIFTY"))).toHaveLength(1);
+  });
+
+  it("'square off all' with no instrument still closes everything", async () => {
+    await setup();
+    expect(await say("sare position square off karo")).toMatch(/Squaring off 3 positions/);
+  });
+});
