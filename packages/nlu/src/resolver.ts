@@ -22,6 +22,9 @@ const GROUPS: Record<string, string[]> = {
   icici: ["ICICIBANK", "ICICIPRULI"],
 };
 const INDICES = new Set(Object.values(INDEX_ALIASES));
+/** "State Bank of India", "ITC Limited": the words left out when comparing names (speech parsing drops them too). */
+const NAME_FILLER = new Set(["of", "the", "and", "&", "ltd", "ltd.", "limited", "co", "co."]);
+const bareName = (s: string) => s.toLowerCase().split(/\s+/).filter((w) => w && !NAME_FILLER.has(w)).join(" ");
 const MONTHS: Record<string, number> = {
   jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4, may: 5, jun: 6, june: 6, jul: 7, july: 7,
   aug: 8, august: 8, sep: 9, sept: 9, september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12,
@@ -39,6 +42,7 @@ export class InstrumentResolver {
   private derivatives = new Map<string, Instrument[]>(); // underlying name -> FUT/CE/PE
   private equities: Instrument[] = [];
   private fuse: Fuse<{ key: string; symbol: string }>;
+  private byName = new Map<string, string>(); // bare company name -> symbol
 
   constructor(instruments: Instrument[], private today: () => string = () => new Date().toISOString().slice(0, 10)) {
     for (const ins of instruments) {
@@ -55,6 +59,8 @@ export class InstrumentResolver {
     for (const e of this.equities) {
       keys.push({ key: e.tradingsymbol.toLowerCase(), symbol: e.tradingsymbol });
       keys.push({ key: e.name.toLowerCase(), symbol: e.tradingsymbol });
+      const bare = bareName(e.name);
+      if (bare && (!this.byName.has(bare) || e.exchange === "NSE")) this.byName.set(bare, e.tradingsymbol);
     }
     for (const [k, v] of Object.entries({ ...INDEX_ALIASES, ...COMMODITY_ALIASES })) keys.push({ key: k, symbol: v });
     this.fuse = new Fuse(keys, { keys: ["key"], includeScore: true, threshold: 0.35, ignoreLocation: true });
@@ -90,6 +96,8 @@ export class InstrumentResolver {
       if (INDEX_ALIASES[w]) return { symbol: INDEX_ALIASES[w]! };
       if (COMMODITY_ALIASES[w]) return { symbol: COMMODITY_ALIASES[w]! };
     }
+    const exact = this.byName.get(bareName(q)); // the company's own name, said in full
+    if (exact) return { symbol: exact };
     if (words.length === 1 && GROUPS[q]) {
       const options = GROUPS[q]!.filter((s) => this.bySymbol.has(s) || this.derivatives.has(s)).map((s) => ({ label: this.bySymbol.get(s)?.name ?? s, value: s }));
       return { ask: { kind: "ask", slot: "instrument", question: `Which one: ${options.map((o) => o.label).join(", ")}?`, options } };

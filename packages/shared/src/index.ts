@@ -41,7 +41,9 @@ export interface ParsedIntent {
   fraction?: number; // "aadha" = 0.5
   allPositions?: boolean; // "square off all", "sab nikal do"
   stopLoss?: boolean; // "cancel the stop loss": the command is about the stop-loss order
-  reference?: boolean; // "it", "that", "isko"
+  reference?: boolean; // "it", "that", "isko", "add" (more of the same)
+  /** The instrument wasn't said: Buddy took the last one from the conversation, so the order is read back for "confirm". */
+  fromContext?: boolean;
   query?: QueryKind;
   confirm?: "YES" | "NO";
   numbers: number[]; // every number seen, for hallucination checks

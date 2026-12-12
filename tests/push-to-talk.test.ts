@@ -112,6 +112,16 @@ describe("push-to-talk in the engine", () => {
     expect(audit().some((e) => e.event === "echo_dropped")).toBe(false);
   });
 
+  it("answering Buddy's 'Did you mean A, or B?' with one of the names is never taken for echo", async () => {
+    send({ type: "text", text: "buy 10 shares of nippon" });
+    await waitFor(() => got.some((m) => m.type === "reply" && /Did you mean .*BANK BEES/.test(m.text)));
+    heard = "Nippon India ETF Bank BeES";
+    await hold();
+    send({ type: "audio", wavBase64: wav, source: "pill" });
+    await waitFor(() => got.some((m) => m.type === "reply" && /Bought 10 BANKBEES/.test(m.text)));
+    expect(audit().some((e) => e.event === "echo_dropped")).toBe(false);
+  });
+
   it("the pill can be turned off: it is hidden and the key does nothing", async () => {
     await waitFor(() => pills.length > 0);
     expect(pills.at(-1)).toBe(true);
